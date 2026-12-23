@@ -1,0 +1,129 @@
+name: Four AI API smoke test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/four-ai-api-test.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Verify four API keys with one short response each
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          META_API_KEY: ${{ secrets.META_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+          from urllib.error import HTTPError, URLError
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          opener = build_opener(NoRedirect())
+          prompt = "Reply with exactly OK. Nothing else."
+          message = [{"role": "user", "content": prompt}]
+
+          def call(url, headers, payload):
+              req = Request(url, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json", **headers}, method="POST")
+              with opener.open(req, timeout=45) as response:
+                  return json.load(response)
+
+          def responses_text(d):
+              return "".join(c.get("text", "") for item in d["output"] if item.get("type") == "message" for c in item.get("content", []) if c.get("type") == "output_text")
+
+          def gpt(k):
+              return responses_text(call("https://api.openai.com/v1/responses", {"Authorization": "Bearer " + k}, {"model": "gpt-6-luna", "input": prompt, "max_output_tokens": 128, "store": False}))
+
+          def gemini(k):
+              d = call("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent", {"x-goog-api-key": k}, {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"maxOutputTokens": 128}})
+              return "".join(p.get("text", "") for p in d["candidates"][0]["content"]["parts"] if not p.get("thought"))
+
+          def muse(k):
+              d = call("https://api.meta.ai/v1/chat/completions", {"Authorization": "Bearer " + k}, {"model": "muse-ember-1.1", "messages": message, "reasoning_effort": "minimal", "max_completion_tokens": 128})
+              return d["choices"][0]["message"]["content"]
+
+          def claude(k):
+              d = call("https://api.anthropic.com/v1/messages", {"x-api-key": k, "anthropic-version": "2023-06-01"}, {"model": "claude-haiku-4-5", "max_tokens": 32, "messages": message})
+              return "".join(p.get("text", "") for p in d["content"] if p.get("type") == "text")
+
+          failed = False
+          for name, env, fn in [
+              ("GPT", "OPENAI_API_KEY", gpt),
+              ("Gemini", "GEMINI_API_KEY", gemini),
+              ("Muse", "META_API_KEY", muse),
+              ("Claude", "ANTHROPIC_API_KEY", claude),
+          ]:
+              k = os.environ.get(env, "").strip()
+              if not k:
+                  print(f"RESULT {name}: FAIL missing secret {env}")
+                  failed = True
+                  continue
+              try:
+                  answer = fn(k)
+                  if not isinstance(answer, str) or answer.strip().upper().rstrip(".") != "OK":
+                      print(f"RESULT {name}: FAIL unexpected or incomplete response")
+                      failed = True
+                  else:
+                      print(f"RESULT {name}: PASS generated OK")
+              except HTTPError as exc:
+                  print(f"RESULT {name}: FAIL HTTP {exc.code}")
+                  failed = True
+              except (URLError, TimeoutError):
+                  print(f"RESULT {name}: FAIL network or timeout")
+                  failed = True
+              except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+                  print(f"RESULT {name}: FAIL unexpected response format")
+                  failed = True
+          if failed:
+              raise SystemExit(1)
+          PY
+
+  publish-test:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: write
+    steps:
+      - name: Save four fixed test receipts (not trading plans)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import base64, json, os
+          from urllib.request import Request, build_opener, HTTPRedirectHandler
+          from urllib.error import HTTPError
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+          opener = build_opener(NoRedirect())
+          for name in ("gpt", "gemini", "muse", "claude"):
+              path = f"api_smoke_tests/{os.environ['RUN_ID']}-{os.environ['RUN_ATTEMPT']}/{name}.md"
+              body = f"# {name} API smoke test\n\nVerified response: OK\n\nNot a trading plan.\n"
+              payload = {"message": "Record " + name + " API smoke test", "content": base64.b64encode(body.encode()).decode(), "branch": "main"}
+              req = Request("https://api.github.com/repos/" + os.environ["REPOSITORY"] + "/contents/" + path, data=json.dumps(payload).encode(), method="PUT", headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json", "Content-Type": "application/json", "X-GitHub-Api-Version": "2022-11-28"})
+              try:
+                  with opener.open(req, timeout=20) as r:
+                      if r.status != 201:
+                          raise SystemExit("Unexpected creation status")
+                  print("SAVED " + path)
+              except HTTPError as exc:
+                  raise SystemExit(f"GitHub write failed HTTP {exc.code}")
+          PY
