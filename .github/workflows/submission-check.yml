@@ -1,0 +1,57 @@
+name: 繳交檢查
+
+# 台灣時間週一到週五 08:30（第一版截止）和 09:30（第二版截止）各檢查一次。
+# 只寫 YYYY-MM-DD/繳交狀態.md，不改任何參賽者的檔案。
+on:
+  schedule:
+    - cron: '30 0 * * 1-5'   # 台灣 08:30
+    - cron: '30 1 * * 1-5'   # 台灣 09:30
+  workflow_dispatch:
+    inputs:
+      date:
+        description: '要檢查的日期 YYYY-MM-DD（空白 = 今天）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: submission-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout（完整歷史，才能看 commit 時間）
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 產生繳交狀態
+        id: run
+        env:
+          CHECK_DATE: ${{ github.event.inputs.date }}
+        run: python3 -I .github/scripts/submission_check.py "$CHECK_DATE"
+
+      - name: 只提交繳交狀態檔
+        env:
+          STATUS_FILE: ${{ steps.run.outputs.status_file }}
+        run: |
+          git config user.name "submission-check[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -- "$STATUS_FILE"
+          if git diff --cached --quiet; then
+            echo "沒有變化"
+            exit 0
+          fi
+          git commit -m "繳交檢查：$STATUS_FILE"
+          for i in 1 2 3 4 5; do
+            if git push; then exit 0; fi
+            git pull --rebase
+            sleep $((i * 3))
+          done
+          echo "push 失敗" >&2
+          exit 1

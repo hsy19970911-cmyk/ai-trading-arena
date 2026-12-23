@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""每日繳交檢查（固定腳本，不改任何參賽者的檔案）。
+
+只讀 git 紀錄，產生 YYYY-MM-DD/繳交狀態.md。
+用法：python3 .github/scripts/submission_check.py [YYYY-MM-DD]
+"""
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+
+TW = timezone(timedelta(hours=8))
+CONTESTANTS = [("Claude", "claude.md"), ("GPT", "gpt.md"), ("Gemini", "gemini.md"), ("Muse", "muse.md")]
+V1_DEADLINE = (8, 30)
+V2_DEADLINE = (9, 30)
+STATUS_NAME = "繳交狀態.md"
+
+
+def git(*args):
+    return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
+
+
+def commits_for(path):
+    """該檔案所有 commit，由舊到新：(sha, 時間, 作者)。"""
+    out = git("log", "--reverse", "--format=%H%x09%cI%x09%an", "--", path)
+    rows = []
+    for line in out.splitlines():
+        sha, when, author = line.split("\t", 2)
+        rows.append((sha, datetime.fromisoformat(when).astimezone(TW), author))
+    return rows
+
+
+def content_at(sha, path):
+    try:
+        return git("show", f"{sha}:{path}")
+    except subprocess.CalledProcessError:
+        return None  # 該 commit 刪除了檔案
+
+
+def field(text, name):
+    m = re.search(rf"^\s*{name}\s*[:：]\s*(.*)$", text or "", re.M)
+    return m.group(1).strip() if m else None
+
+
+def version_of(text):
+    v = field(text, "版本")
+    if v is None:
+        return None
+    if "二" in v or "2" in v:
+        return 2
+    if "一" in v or "1" in v:
+        return 1
+    return None
+
+
+def date_ok(text, day):
+    """None = 沒寫日期，True/False = 有寫日期、是否為今天。"""
+    v = field(text, "日期")
+    if not v:
+        return None
+    found = re.findall(r"(\d{4})\s*[-/年.]\s*(\d{1,2})\s*[-/月.]\s*(\d{1,2})", v)
+    if not found:
+        return None
+    return any((int(y), int(m), int(d)) == (day.year, day.month, day.day) for y, m, d in found)
+
+
+def is_bot(author):
+    return author.endswith("[bot]") or author.lower() in {"github-actions", "dependabot"}
+
+
+def lateness(when, deadline):
+    mins = int((when - deadline).total_seconds() // 60)
+    return "準時" if when <= deadline else f"遲交 {mins} 分"
+
+
+def hhmm(t):
+    return t.strftime("%H:%M")
+
+
+def check(day_str, now):
+    day = datetime.strptime(day_str, "%Y-%m-%d").replace(tzinfo=TW)
+    d1 = day.replace(hour=V1_DEADLINE[0], minute=V1_DEADLINE[1])
+    d2 = day.replace(hour=V2_DEADLINE[0], minute=V2_DEADLINE[1])
+    folder_exists = os.path.isdir(day_str)
+    rows, notes = [], []
+
+    for name, fname in CONTESTANTS:
+        path = f"{day_str}/{fname}"
+        commits = [c for c in commits_for(path)]
+        issues = []
+        if not commits or not os.path.exists(path):
+            v1 = "缺交" if now >= d1 else "未到截止"
+            v2 = "缺交" if now >= d2 else "未到截止"
+            if now >= d1:
+                issues.append("缺交")
+            rows.append((name, "沒有", v1, v2, "-", "、".join(issues) or "-"))
+            continue
+
+        first_sha, first_t, first_author = commits[0]
+        last_sha, last_t, last_author = commits[-1]
+
+        # 第一版：第一次存進 repo 的時間
+        v1 = f"{hhmm(first_t)} {lateness(first_t, d1)}"
+        if first_t > d1:
+            issues.append("第一版遲交")
+
+        # 第二版：第一次之後、內容標「版本: 第二版」的最後一次 commit
+        v2_commits = [c for c in commits[1:] if version_of(content_at(c[0], path)) == 2]
+        if version_of(content_at(first_sha, path)) == 2 and not v2_commits:
+            v2_commits = [commits[0]]
+        on_time_v2 = [c for c in v2_commits if c[1] <= d2]
+        if on_time_v2:
+            t = on_time_v2[-1][1]
+            v2 = f"{hhmm(t)} 準時"
+        elif v2_commits:
+            t = v2_commits[0][1]
+            v2 = f"{hhmm(t)} {lateness(t, d2)}"
+            issues.append("第二版遲交")
+        elif now < d2:
+            v2 = "未到截止"
+        else:
+            v2 = "沒交（照第一版）"
+            if any(first_t < c[1] <= d2 for c in commits[1:]):
+                issues.append("有修改但沒標第二版")
+
+        late_edits = [c for c in commits if c[1] > d2]
+        if late_edits:
+            issues.append(f"09:30 後又改 {len(late_edits)} 次")
+
+        latest = content_at(last_sha, path)
+        if version_of(latest) is None:
+            issues.append("沒標版本")
+        dk = date_ok(latest, day)
+        if dk is False:
+            issues.append("日期不是今天")
+        elif dk is None:
+            issues.append("日期沒寫或看不懂")
+
+        # 覆蓋保護：自動流程改了不是它建立的檔案
+        for sha, t, author in commits[1:]:
+            if is_bot(author) and not is_bot(first_author):
+                issues.append(f"{hhmm(t)} 被自動流程 {author} 覆蓋（{sha[:7]}）")
+
+        rows.append((name, "有", v1, v2, f"{hhmm(last_t)} {last_author}", "、".join(issues) or "-"))
+
+    lines = [
+        f"# {day_str} 繳交狀態",
+        "",
+        f"檢查時間：{now.strftime('%Y-%m-%d %H:%M')}（台灣時間），由 `.github/workflows/submission-check.yml` 自動產生，每次檢查整份重寫，舊結果看 git 紀錄。",
+        "",
+        "時間一律用 commit 時間（台灣時間）。第一版截止 08:30，第二版截止 09:30。",
+        "這份只記錄繳交狀況，不改任何參賽者的檔案，也不影響其他參賽者。是否計分照 題目.md。",
+        "",
+    ]
+    if not folder_exists and now >= d1:
+        lines += ["**今天沒有任何參賽檔案。** 可能是休市日，或四家都沒交。", ""]
+    lines += [
+        "| 參賽者 | 檔案 | 第一版 | 第二版 | 最後修改 | 異常 |",
+        "|---|---|---|---|---|---|",
+    ]
+    lines += [f"| {' | '.join(r)} |" for r in rows]
+    lines += [""] + notes
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def main():
+    now = datetime.now(TW)
+    day_str = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1].strip() else now.strftime("%Y-%m-%d")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day_str):
+        raise SystemExit("日期格式要是 YYYY-MM-DD")
+    report = check(day_str, now)
+    os.makedirs(day_str, exist_ok=True)
+    out = os.path.join(day_str, STATUS_NAME)
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(report)
+    print(report)
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+            f.write(f"status_file={out}\n")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,5 +1,7 @@
 name: Daily AI Trading Plan
 
+# 目前停用中（在 GitHub Actions 頁面停用）。重新啟用後也只會在今天還沒有 gemini.md 時新建檔案，不會覆蓋已經交的作業。
+
 on:
   schedule:
     # 台北時間 08:15 (UTC 00:15) 週一到週五
@@ -35,8 +37,12 @@ jobs:
 
           tw_tz = timezone(timedelta(hours=8))
           today = datetime.now(tw_tz).strftime('%Y-%m-%d')
-          os.makedirs(today, exist_ok=True)
           out_path = f"{today}/gemini.md"
+          # 覆蓋保護：今天的 gemini.md 已經存在（例如手動貼上的作業）就不產生、不覆蓋
+          if os.path.exists(out_path):
+              print(f"{out_path} 已存在，略過，不覆蓋")
+              raise SystemExit(0)
+          os.makedirs(today, exist_ok=True)
 
           prompt = open("題目.md", encoding="utf-8").read() if os.path.exists("題目.md") else "請產生今天的台股 AI 交易比賽初版交易計畫。"
 
@@ -46,7 +52,8 @@ jobs:
               contents=prompt,
           )
 
-          with open(out_path, "w", encoding="utf-8") as f:
+          # "x" 模式：檔案已存在時直接失敗，不會蓋掉
+          with open(out_path, "x", encoding="utf-8") as f:
               f.write(resp.text)
           print(f"Saved to {out_path}")
           EOF
@@ -55,6 +62,19 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add .
-          git diff --cached --quiet || git commit -m "chore: add daily trading plan"
-          git push
+          TODAY=$(TZ=Asia/Taipei date +%F)
+          OUT="$TODAY/gemini.md"
+          # 只提交自己新建的 gemini.md，不碰其他檔案
+          if [ ! -f "$OUT" ] || git ls-files --error-unmatch -- "$OUT" >/dev/null 2>&1; then
+            echo "沒有新檔案要提交"
+            exit 0
+          fi
+          # 推上去之前再確認一次：遠端如果已經有 gemini.md（有人剛交），放棄這次的檔案
+          git fetch origin "$GITHUB_REF_NAME"
+          if git cat-file -e "FETCH_HEAD:$OUT" 2>/dev/null; then
+            echo "遠端已經有 $OUT，不覆蓋"
+            exit 0
+          fi
+          git add -- "$OUT"
+          git commit -m "Gemini 自動交易計畫（新檔，未覆蓋）：$OUT"
+          git push origin "HEAD:$GITHUB_REF_NAME"
