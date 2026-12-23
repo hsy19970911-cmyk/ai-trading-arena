@@ -36,6 +36,7 @@
                  │
                  ├─► automtx / luf / dispturn / 處置大跌買（模擬策略）──► CSV、JSON
 證交所快照 ─► misfeed.py ─► limitup.py ─► luf.py
+                  └─► sentilog.py（情緒歷史，只記錄）
 Yahoo 等網站 ─► market.py / groups.py / bottomlight.py
 CSV 帳本 ─► summary.py（模擬總覽）
 Claude 排程 ─► claude_模擬帳.csv、claude_筆記\ ─► summary.py

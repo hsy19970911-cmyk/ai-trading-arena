@@ -103,7 +103,14 @@ Claude 排程 ─► claude_模擬帳.csv
 |---|---|---|
 | `limitup_touches.csv` | `limitup.save()` | 日期、代號、名稱、參考價、漲停價、首次碰到、碰到時委買張／委賣張、碰到時量/昨量、鎖住時最大委買張、打開次數、碰到後最低、13:00鎖住、收盤價、收盤鎖住、隔天開盤、A／B／C 做法的結果 |
 | `disp_auctions.csv` | `dispturn._log_auction()` | 日期、時間、代號、名稱、處置起、處置迄、基準價、昨收、撮合價、這盤量(張)、累計量、買一張數、賣一張數、在跌停 |
-| `bottom_lights.csv` | `bottomlight.run_once()` | 日期、收盤、距60日高、亮燈數、階段、10 個燈；空白可能是「沒亮」，也可能是「沒資料」 |
+| `bottom_lights.csv` | `bottomlight.run_once()` | 日期、收盤、距60日高、亮燈數、階段、10 個燈、有資料燈數。12/24 新版起，沒資料會寫「無資料」 |
+| `bottom_lights_修正前_20261224.csv` | 新版第一次執行時另存 | 修正前的原始內容，不再更動 |
+| `senti_log\bottom_signals.csv` | `bottomlight._log_signal()` | 每次算出的燈號，只增不改 |
+| `senti_log\sentiment_日期.csv` | `sentilog.sample()` | 每分鐘：A、B、C 情緒、品質欄位、台指期價格與起算價 |
+| `senti_log\groups_日期.csv` | `sentilog.group_rows()` | 每分鐘各大類、細族群分數 |
+| `senti_log\stocks_日期.csv` | `sentilog.sample()` | 前 50 大每檔委買、委賣張數 |
+| `senti_log\returns_日期.csv` | `sentilog.make_returns()` | 13:46 後計算的 1、5、15、30 分鐘報酬 |
+| `senti_log\basket_日期.json` | `sentilog.basket()` | 當天固定的名單與權重 |
 | `disp_events.csv` | `disp_backtest.py` | 市場、代號、名稱、處置起、處置迄、天數、第幾次、類型、入關前6日漲跌、條件 |
 
 ## 5. 行情資料
