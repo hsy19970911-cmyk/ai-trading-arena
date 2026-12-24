@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """第四輪的回歸測試（GPT 第三輪審核的 8 項）＋第一階段檢查檔。離線執行。"""
-import importlib.util, inspect, json, os, sys, unittest
+import importlib.util, inspect, json, os, ssl, sys, unittest
 from datetime import date, datetime, timedelta
 from unittest import mock
 
@@ -195,6 +195,21 @@ class N8Clock(T.Base):
         s, slept = self.market(1.5, True); self.assertEqual((s['time_limits']['waited_seconds'], s['quotes'][0]['status'], s['quotes'][0]['clock_lead_seconds']), (1.5, 'fresh', 0))   # 等時間追上才算即時
         s, slept = self.market(1.5, False); self.assertEqual((s['quotes'][0]['status'], s['quotes'][0]['usable']), ('clock_skew', False))
         s, slept = self.market(30, True); self.assertEqual((slept, s['quotes'][0]['status']), ([], 'stale'))
+
+
+class TwseCertificate(unittest.TestCase):
+    def test_only_format_check_relaxed(self):
+        c = ab.lenient_context(); self.assertEqual((c.verify_mode, c.check_hostname, c.verify_flags & ssl.VERIFY_X509_STRICT), (ssl.CERT_REQUIRED, True, 0))
+
+    def test_only_twse_uses_it(self):
+        self.assertEqual(ab.LENIENT_HOSTS, {'www.twse.com.tw'}); used = []
+        def fake(n):
+            def op(req, timeout=0): used.append(n); raise ab.urllib.error.HTTPError(req.full_url, 404, '', {}, None)
+            return T.types.SimpleNamespace(open=op)
+        with mock.patch.object(ab, '_lenient', fake('寬')), mock.patch.object(ab, '_opener', fake('嚴')):
+            for u in (ab.Calendar.URL, 'https://api.github.com/x', ab.Fugle.BASE, 'https://openapi.taifex.com.tw/x', 'https://www.twse.com.tw.evil.example/x'):
+                with self.assertRaises(ab.HttpError): ab.http_json(u)
+        self.assertEqual(used, ['寬', '嚴', '嚴', '嚴', '嚴'])
 
 
 class Stage1(T.Base):

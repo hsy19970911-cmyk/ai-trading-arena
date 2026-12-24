@@ -16,7 +16,7 @@
 設定檔 config.json（參考 config.example.json）；金鑰只從環境變數讀：
 FUGLE_API_KEY、GEMINI_API_KEY、ARENA_GITHUB_TOKEN（付費的三家另有 OPENAI／META／ANTHROPIC_API_KEY）
 """
-import base64, collections, hashlib, json, os, random, re, sys, threading, time
+import base64, collections, hashlib, json, os, random, re, ssl, sys, threading, time
 import urllib.error, urllib.parse, urllib.request
 from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -100,6 +100,18 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 _opener = urllib.request.build_opener(_NoRedirect())
+
+
+def lenient_context():
+    """證交所的憑證少了 Subject Key Identifier，Python 3.13 起的嚴格格式檢查不接受（12/25 在主辦人電腦實際遇到）。
+    只關掉這項格式檢查；憑證來源、期限、網址是否相符都照常驗證。"""
+    c = ssl.create_default_context()
+    c.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    return c
+
+
+LENIENT_HOSTS = {'www.twse.com.tw'}      # 只有這個網站，其他一律嚴格
+_lenient = urllib.request.build_opener(urllib.request.HTTPSHandler(context=lenient_context()), _NoRedirect())
 _local = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
 
@@ -120,7 +132,7 @@ def http_json(url, headers=None, payload=None, method=None, timeout=20, tries=3,
             before()
         try:
             req = urllib.request.Request(url, data=data, headers=h, method=method)
-            with (_local if local else _opener).open(req, timeout=timeout) as r:
+            with (_local if local else _lenient if host in LENIENT_HOSTS else _opener).open(req, timeout=timeout) as r:
                 return json.loads(r.read().decode('utf-8'))
         except urllib.error.HTTPError as e:
             err = HttpError(e.code, host)
