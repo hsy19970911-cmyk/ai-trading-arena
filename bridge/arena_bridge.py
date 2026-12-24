@@ -705,10 +705,6 @@ def validate_plan(text, ai, version, day):
 
 
 # ---------------- 交卷（只能新建，沒有任何覆蓋寫入的程式碼） ----------------
-class NeedsApproval(ArenaError):
-    """第二版要蓋掉第一版才能交；主辦人還沒核准，所以不送出。"""
-
-
 def blob_sha(text):
     b = text.encode('utf-8')
     return hashlib.sha1(b'blob %d\0' % len(b) + b).hexdigest()
@@ -755,7 +751,7 @@ class Submitter:
             return f'test/arena-bridge/{day.isoformat()}{"-" + run if run else ""}/{ai}_v{version}.md'
         if run:
             raise ArenaError('正式模式沒有測試編號')
-        return f'{day.isoformat()}/{ai}.md'
+        return f'{day.isoformat()}/{ai}{"_v2" if version == 2 else ""}.md'      # 第二版另存新檔，不動第一版
 
     def seconds_left(self, day, window):
         if window is None:
@@ -834,8 +830,6 @@ class Submitter:
                     c = old.get('nonce') and self.owned(path, old['nonce'], old['sha'])
                     if c:                                          # 上次其實寫進去了，只是沒收到回應
                         return self._done(rec, key, old, c, day, window)
-                    if self.mode == 'live' and version == 2:
-                        raise NeedsApproval(f'{path} 已經有第一版；覆蓋機制還沒核准，第二版只存本機')
                     raise ArenaError(f'{path} 已經存在而且不是這次交的，不覆蓋')
                 nonce = os.urandom(16).hex()
                 old = dict(state='pending', path=path, ai=ai, version=version, branch=self.branch, nonce=nonce, sha=blob_sha(text))
@@ -984,11 +978,7 @@ class Runner:
             raise ArenaError('作業格式不合格：' + '；'.join(bad))
         with open(base + '.md', 'w', encoding='utf-8') as f:
             f.write(text)
-        try:
-            return self.sub.submit(ai, version, text, day, window=(V1_OPEN, V1_END) if version == 1 else (V2_OPEN, V2_END))
-        except NeedsApproval as e:
-            self.log('error', 'v2_held', ai=ai, reason=str(e), file=base + '.md')
-            return {'state': 'held', 'file': base + '.md'}
+        return self.sub.submit(ai, version, text, day, window=(V1_OPEN, V1_END) if version == 1 else (V2_OPEN, V2_END))
 
     def tick(self):
         if os.path.exists(self.sub.stop_file):
@@ -1102,7 +1092,7 @@ def probe(market):
 def test_plan(ai, version, day):
     t = (f'版本: 第{"一" if version == 1 else "二"}版\n日期: {day.isoformat()}\nAI: {AIS[ai]}\n大盤看法: 盤整\n信心: 1\n'
          '昨收資料: 隔離測試，不是交易計畫，不計分\n參考昨天: 無\n台指期規則: 無\n個股期: 無\n現股當沖: 無\n')
-    return ('修改紀錄:\n- 隔離測試 / 保留 / 驗證第二版覆蓋\n' if version == 2 else '') + t
+    return ('修改紀錄:\n- 隔離測試 / 保留 / 驗證第二版另存新檔\n' if version == 2 else '') + t
 
 
 def submit_test(cfg, log, sub=None):

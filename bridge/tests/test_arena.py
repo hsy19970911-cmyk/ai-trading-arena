@@ -262,10 +262,20 @@ class Submit(Base):
             self.assertEqual(self.gh.files['2026-12-28/gpt.md'], text)
         self.assertFalse(self.gh.puts); self.assertFalse(os.path.exists(os.path.join(self.tmp, 'data', 'submissions.jsonl')))
 
-    def test_v2_needs_approval(self):
-        s = self.live(); self.go(s); before = dict(self.gh.files); self.now = at('09:25')
-        with self.assertRaises(ab.NeedsApproval): self.go(s, v=2, window=self.W2)
-        self.assertEqual(self.gh.files, before)
+    def test_live_v2_is_a_new_file(self):
+        s = self.live(); self.go(s); first = self.gh.files['2026-12-28/gpt.md']; self.now = at('09:25')
+        self.assertEqual(self.go(s, v=2, window=self.W2)['path'], '2026-12-28/gpt_v2.md')
+        self.assertEqual(self.gh.files, {'2026-12-28/gpt.md': first, '2026-12-28/gpt_v2.md': ab.test_plan('gpt', 2, DAY)})
+        s = self.live(hm='09:25'); os.remove(s.receipts); self.gh.add('2026-12-28/gpt_v2.md', '別人的第二版')
+        with self.assertRaisesRegex(ab.ArenaError, '不覆蓋'): self.go(s, v=2, window=self.W2)
+
+    def test_live_settle_reads_both_files(self):
+        cfg = dict(self.cfg, ais={'gpt': dict(mode='inbox')}, github=dict(repo='o/r', branch='main', mode='live')); seen = []
+        files = {'2026-12-28/gpt.md': [(at('08:10'), ab.test_plan('gpt', 1, DAY))], '2026-12-28/gpt_v2.md': [(at('09:25'), ab.test_plan('gpt', 2, DAY))]}
+        with mock.patch.object(st, 'history', lambda repo, br, p, day, token='': (seen.append(p), files[p])[1]):
+            st.run_day(types.SimpleNamespace(cfg=cfg, market=None, clock=lambda: at('13:55'), log=quiet), DAY)
+        r = ab.load_json(os.path.join(cfg['data_dir'], str(DAY), 'settle.json'), {})['result']['gpt']
+        self.assertEqual((seen, r['has_v1'], r['has_v2']), (list(files), True, True))
 
     def test_no_duplicate(self):
         for v, hm, w in ((1, '08:10', self.W1), (2, '09:25', self.W2)):
@@ -640,7 +650,7 @@ class Formal(Base):
     def test_versions(self):
         p = ab.test_plan
         h = [(at('08:10'), p('gpt', 1, DAY)), (at('08:20'), p('gpt', 1, DAY) + '#b'), (at('08:50'), p('gpt', 1, DAY) + '#late'), (at('09:25'), p('gpt', 2, DAY))]
-        a, b = st.pick_versions(h); self.assertEqual((a[0], b[0]), (at('08:20'), at('09:25')))
+        a, b = st.pick_versions(h[::-1]); self.assertEqual((a[0], b[0]), (at('08:20'), at('09:25')))
 
 
 class Settle(unittest.TestCase):

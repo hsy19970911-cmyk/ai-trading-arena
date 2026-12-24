@@ -301,7 +301,9 @@ def history(repo, branch, path, day, fetch=ab.http_json, token=''):
 
 
 def pick_versions(hist):
-    """第一版：08:30 前的最後一次；沒有就用遲交的第一次。第二版：標明第二版的最後一次。"""
+    """第一版：08:30 前的最後一次；沒有就用遲交的第一次。第二版：標明第二版的最後一次。
+    自動交卷兩版是兩個檔案；手動交的仍可能照舊寫在同一個檔案，所以看標頭和時間，不看檔名。"""
+    hist = sorted(hist, key=lambda x: x[0])
     two = [x for x in hist if '二' in (ab.head(x[1], '版本') or '')]
     one = [x for x in hist if x not in two and (not two or x[0] < two[-1][0])]
     early = [x for x in one if x[0].strftime('%H:%M') <= ab.V1_END]
@@ -353,7 +355,7 @@ def run_day(runner, day):
     g, tok = cfg['github'], os.environ.get('ARENA_GITHUB_TOKEN', '')
     allp = {}
     for ai in cfg['ais']:
-        paths = [f'{day}/{ai}.md'] if g.get('mode') == 'live' else [f'test/arena-bridge/{day}/{ai}_v{v}.md' for v in (1, 2)]
+        paths = [f'{day}/{ai}.md', f'{day}/{ai}_v2.md'] if g.get('mode') == 'live' else [f'test/arena-bridge/{day}/{ai}_v{v}.md' for v in (1, 2)]
         v1, v2 = pick_versions([x for p in paths for x in history(g['repo'], g['branch'], p, day, token=tok)])
         allp[ai] = orders_from(v1, v2) + (bool(v1), bool(v2))
     folder = os.path.join(cfg['data_dir'], str(day))
