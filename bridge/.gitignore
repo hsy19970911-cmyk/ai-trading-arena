@@ -5,3 +5,4 @@ arena_feed/
 *.bak
 *.patched.py
 __pycache__/
+stage1_report.txt

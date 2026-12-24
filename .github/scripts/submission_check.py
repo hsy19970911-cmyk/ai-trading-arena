@@ -45,14 +45,11 @@ def field(text, name):
 
 
 def version_of(text):
-    v = field(text, "版本")
-    if v is None:
+    """1、2，或 None（沒寫、看不懂、兩個都寫）。規則和 bridge/arena_bridge.py 的 version_of 相同，測試會比對。"""
+    m = re.match(r"(?:第|[vV])?\s*([一二12１２])\s*(?:版|$|(?=[\s(（]))(.*)$", field(text, "版本") or "")
+    if not m or re.search(r"[/／、或]\s*(?:第|[vV])?\s*[一二12１２]\s*(?:版|$)", m[2]):
         return None
-    if "二" in v or "2" in v:
-        return 2
-    if "一" in v or "1" in v:
-        return 1
-    return None
+    return 1 if m[1] in "一1１" else 2
 
 
 def date_ok(text, day):

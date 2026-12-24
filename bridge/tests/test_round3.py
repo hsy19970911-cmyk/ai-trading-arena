@@ -182,11 +182,11 @@ class A6(T.TapBase):
 
 class A7(ForH):
     PLAN = T.Formal.PLAN
-    D = dict(open=100.0, high=100.0, low=100.0, last=100.0, volume=300.0)
+    D = dict(open=100.0, high=100.0, low=100.0, last=100.0, volume=300.0, date='20261228')
 
     def fut(self, **k):
         r = raw('stock_future', src=ts('13:45'), product='CCF', contract_month='202701', cover=list(range(int(ts('08:45')), int(ts('13:45')), 60)))
-        return r | dict(self.D, volume=300) | k
+        return r | dict(self.D, volume=300, date=None) | k
 
     def test_close_needs_own_official_row(self):
         d = {('CCF', '202701'): {'一般': dict(self.D)}}; c = lambda r, d_: st.completeness(r, DAY, d_)

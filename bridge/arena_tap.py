@@ -89,7 +89,7 @@ def on_quote(s, d):
             return
         g = lambda k: (getattr(s, k, 0) or 0) / d
         _dq.append((now_fn(), s.bstrStockNo, s.bstrStockName or '', s.nClose / d, s.nTQty or 0, bool(getattr(s, 'nSimulate', 0)),
-                    g('nRef'), g('nOpen'), g('nHigh'), g('nLow'), g('nBid'), g('nAsk')))
+                    g('nRef'), g('nOpen'), g('nHigh'), g('nLow'), g('nBid'), g('nAsk'), getattr(s, 'nTradingDay', 0) or 0))
     except Exception as e:
         _s['err'] = str(e)[:80]
 
@@ -180,7 +180,7 @@ def _pos(v):
 
 def _event(ev):
     """只用這個商品自己的更新判斷。別的商品有沒有在動，不能證明這個商品的資料完整。"""
-    ts, code, name, last, vol, sim, ref, op, hi, lo, bid, ask = ev
+    ts, code, name, last, vol, sim, ref, op, hi, lo, bid, ask, tday = ev
     m = int(ts // 60) * 60
     if _s['last'] is None:
         _q.clear(); _since.clear()
@@ -211,7 +211,8 @@ def _event(ev):
             else:
                 b[2] = max(b[2], h); b[3] = min(b[3], l); b[4] = last; b[5] += add
     _q[code] = dict(code=code, name=name, last=last, ref=_pos(ref), open=_pos(op), high=_pos(hi), low=_pos(lo), bid=_pos(bid),
-                    ask=_pos(ask), volume=vol, trade_at=traded, received_at=ts)
+                    ask=_pos(ask), volume=vol, trade_at=traded, received_at=ts,
+                    quoted_at=ts, trading_day=tday)
 
 
 def drain():
@@ -250,24 +251,34 @@ def dump(hours=7):
                                    bars=[list(b) for t, b in sorted(_bars.get(c, {}).items()) if t >= cut]) for c, q in _q.items()}}
 
 
+def _trial_quote(c):
+    """這次試訂開始之後、同一天才收到的正式報價。以前留下的、試撮的、交易日不對的都不算。"""
+    q, t0 = _q.get(c), _s['trial_t0']
+    day = lambda x: datetime.fromtimestamp(x, TW).strftime('%Y%m%d')
+    if not q or not t0 or q['quoted_at'] < t0 or day(q['quoted_at']) != day(t0):
+        return None
+    if q['trading_day'] and str(q['trading_day']) != day(t0):     # 群益有給交易日就要相符；沒給的話，之後靠當天日報比對
+        return None
+    return dict(q)
+
+
 def _trial():
     """試訂到報價就把當下的開高低收量存下來，之後和期交所官方日報比對。"""
     c = _s['trial']
-    if not c or _s['trial_done'] == 'saved':
+    if not c:
         return
-    q = _q.get(c)
-    if q and _s['trial_t0']:
-        _s['trial_done'] = 'saved'
-    elif _s['trial_done'] != 'rejected' and not (_s['trial_t0'] and now_fn() - _s['trial_t0'] > TRIAL_SEC):
+    q = None if _s['trial_done'] == 'rejected' else _trial_quote(c)
+    if not q and _s['trial_done'] != 'rejected' and not (_s['trial_t0'] and now_fn() - _s['trial_t0'] > TRIAL_SEC):
         return
     res = _load('trials.json', {})
-    res[c] = dict(at=now_fn(), result='captured' if q else _s['trial_done'] or 'no_quote',
-                  quote=dict(q or {}))
+    res[c] = dict(at=q['quoted_at'] if q else now_fn(), started_at=_s['trial_t0'], quote=q or {},
+                  result='captured' if q else _s['trial_done'] or 'no_quote')
     _save('trials.json', res)
     try:
         os.remove(_path('trial.json'))
     except OSError:
         pass
+    _s.update(trial=None, trial_t0=0.0, trial_done='')
 
 
 def _loop():

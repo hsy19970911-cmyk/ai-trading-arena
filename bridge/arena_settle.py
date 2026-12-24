@@ -5,7 +5,7 @@
 結果只存本機 arena_data\\模式\\日期\\settle.json、settle.md，不會寫進 GitHub，也不改任何歷史成績。
 主辦人執行 confirm-settle 後，餘額和資格才會寫進 ledger.json，延續到下一個交易日。
 """
-import base64, json, os, re, urllib.parse
+import base64, json, math, os, re, urllib.parse
 from datetime import date, datetime, timedelta
 
 import arena_bridge as ab
@@ -204,10 +204,16 @@ def simulate(orders, bars, opt, balances, closes=None):
             rounds += 1; stops = stops + 1 if why == '停損' else 0
 
     def margin(o, px):
-        r = opt['margin'].get('TMF') if o['code'] == 'TMF' else opt['margin'].get('stock_future_rate')
-        if o['code'] != 'TMF':
-            r = (opt['margin'].get('stock_future_rates') or {}).get(o['code'], r)
-        return None if not r else r if o['code'] == 'TMF' else px * o['size'] * r
+        """一口要多少原始保證金。要是有限、大於零的數字（個股期是 0 到 1 的比例），否則回 None＝未知。"""
+        mg = opt['margin'] if isinstance(opt.get('margin'), dict) else {}
+        if o['code'] == 'TMF':
+            r = mg.get('TMF')
+        else:
+            rs = mg.get('stock_future_rates')
+            r = (rs if isinstance(rs, dict) else {}).get(o['code'], mg.get('stock_future_rate'))
+        if isinstance(r, bool) or not isinstance(r, (int, float)) or not math.isfinite(r) or r <= 0:
+            return None
+        return r if o['code'] == 'TMF' else px * o['size'] * r if r <= 1 else None
 
     def leave(p, d, m):
         """這一分鐘會不會停損或停利：回傳 (價格, 原因) 或 None。同一分鐘都碰到，先算停損。"""
@@ -287,6 +293,10 @@ def simulate(orders, bars, opt, balances, closes=None):
                     ok &= hit(px, *c)
             if not ok:
                 continue
+            if o['ver'] == 1 and o['end'] < 1440 and abs(e - o['end']) < 1e-9:
+                # 第一版訊號和第二版提交在同一秒：commit 只到秒，分不出先後。主辦人訂規則以前不猜
+                o['dead'] = '和第二版同秒'; review.append(f'{o["code"]} {e // 60:02}:{e % 60:02}:00 第一版的訊號和第二版提交在同一秒，算哪一版要人工判定')
+                continue
             if opt['fill'] == 'next_open':
                 nb = d['m1'].get(e)
                 if not nb:
@@ -348,11 +358,11 @@ def history(repo, branch, path, day, fetch=ab.http_json, token=''):
 def pick_versions(hist):
     """第一版：08:30:00 以前的最後一次。第二版：09:30:00 以前、標明第二版的最後一次。
     自動交卷兩版是兩個檔案；手動交的仍可能照舊寫在同一個檔案，所以看標頭和時間，不看檔名。
-    第一版沒有準時的，先拿第一次遲交的來算草稿，late() 會標成要主辦人決定。"""
+    版本看不懂的不採用，late() 會標出來。第一版沒有準時的，先拿第一次遲交的來算草稿，late() 會標成要主辦人決定。"""
     hist = sorted(hist, key=lambda x: x[0])
-    v2 = lambda x: '二' in (ab.head(x[1], '版本') or '')
-    two = [x for x in hist if v2(x) and x[0].strftime('%H:%M:%S') <= ab.V2_END + ':00']
-    one = [x for x in hist if not v2(x) and x[0].strftime('%H:%M:%S') <= ab.V2_END + ':00' and (not two or x[0] < two[-1][0])]
+    ver = lambda x: ab.version_of(x[1])
+    two = [x for x in hist if ver(x) == 2 and x[0].strftime('%H:%M:%S') <= ab.V2_END + ':00']
+    one = [x for x in hist if ver(x) == 1 and x[0].strftime('%H:%M:%S') <= ab.V2_END + ':00' and (not two or x[0] < two[-1][0])]
     early = [x for x in one if x[0].strftime('%H:%M:%S') <= ab.V1_END + ':00']
     return (early[-1] if early else one[0] if one else None), (two[-1] if two else None)
 
@@ -364,13 +374,21 @@ def late(hist, v1, v2):
         out.append(f'第一版 {f(v1)} 才交，超過 08:30:00，算不算由主辦人決定')
     if v2 and f(v2) < '09:15:00':
         out.append(f'第二版 {f(v2)} 就交了，早於 09:15:00，算不算由主辦人決定')
+    x = [x for x in hist if ab.version_of(x[1]) is None]
+    if x:
+        out.append(f'有 {len(x)} 次提交的版本看不懂（最早 {f(min(x))}），沒有採用，由主辦人決定')
+    x = [x for x in hist if ab.version_of(x[1]) == 1 and x != v1 and ab.V1_END + ':00' < f(x) <= ab.V2_END + ':00']
+    if x:
+        out.append(f'08:30:00 以後又有 {len(x)} 次標成第一版的提交（最早 {f(min(x))}），沒有採用，由主辦人決定')
     x = [x for x in hist if f(x) > ab.V2_END + ':00']
     if x:
         out.append(f'09:30:00 以後又有 {len(x)} 次提交（最早 {f(min(x))}），沒有採用，由主辦人決定')
     return out
 
 
-def orders_from(v1, v2):
+def orders_from(v1, v2, ai=None, sf=None):
+    """先驗證整份作業（格式、日期、選手、版本）。不合格的整份標人工判定，不會變成「沒有單」。
+    日期以提交那一天為準；ai 沒給時，只檢查標頭寫的是不是四位選手之一。"""
     out, manual = [], []
     sec_ = lambda x: x.hour * 60 + x.minute + x.second / 60        # 精確到秒
     cut = sec_(v2[0]) if v2 else 24 * 60
@@ -378,6 +396,11 @@ def orders_from(v1, v2):
         if not v:
             continue
         start = sec_(v[0])
+        who = ai or next((a for a, n in ab.AIS.items() if n.lower() in (ab.head(v[1], 'AI') or '').lower()), None)
+        bad = ab.validate_plan(v[1], who, ver, v[0].date(), sf) if who else ['AI 名稱不是參賽者']
+        if bad:
+            manual.append(dict(version=ver, section='整份作業', no=0, code='-', reason='作業不合格：' + '；'.join(bad)))
+            continue
         items = ab.parse_plan(v[1])
         for sec in ab.SECTIONS:
             for i, it in enumerate(items[sec], 1):
@@ -391,12 +414,25 @@ def orders_from(v1, v2):
     return out, manual
 
 
-def completeness(raw, day, daily=None):
+def completeness(raw, day, daily=None, want=None):
     """這個商品自己的整盤資料要完整，收盤也要有自己的證據。回傳 (不完整的原因, 收盤價)；完整時原因是 None。
-    daily：期交所當天日報（ab.daily_rows 的結果）；個股期一定要有，而且開高低收量都要相同。"""
+    daily：期交所當天日報（ab.daily_rows 的結果）；個股期一定要有，而且開高低收量都要相同。
+    want：(作業段落, 代號)，有給就確認這筆行情真的是這個商品。"""
     if raw['error']:
         return raw['error'], None
     t0 = datetime(day.year, day.month, day.day, tzinfo=ab.TW).timestamp()
+    if want:
+        got = {'stock': ('現股當沖', raw.get('id')), 'stock_future': ('個股期', raw.get('underlying')),
+               'micro_future': ('台指期規則', raw.get('product'))}.get(raw['kind'])
+        if got != tuple(want):
+            return '行情不是這個商品', None
+    # 最後報價要屬於結算當天的日盤：現股 09:00 到當天結束，期貨 08:45 到 15:00（夜盤開始）以前
+    a, b = (540, 1440) if raw['kind'] == 'stock' else (525, 900)
+    for k in ('source_ts', 'feed_ts'):
+        if not raw.get(k) or not t0 + a * 60 <= raw[k] < t0 + b * 60:
+            return f'最後報價不是 {day} 日盤的', None
+    if raw.get('date') and raw['date'] != str(day):
+        return f'報價日期是 {raw["date"]}，不是 {day}', None
     rows = [b for b in raw['m1'] if datetime.fromtimestamp(b[0], ab.TW).date() == day]
     if not rows:
         return '當天沒有 K 線', None
@@ -411,11 +447,16 @@ def completeness(raw, day, daily=None):
     if raw['kind'] == 'stock':
         if not raw.get('closed') and (raw.get('source_ts') or 0) < t0 + 810 * 60:
             return '沒有收到這檔股票 13:30 的收盤', None
+        tail = [x for x in rows if x[0] >= t0 + 805 * 60]
+        if not ab.num(raw['last']) or (tail and tail[-1][4] != raw['last']):
+            return '收盤報價和最後一根 K 線不同', None
         return None, raw['last']
     if raw['kind'] == 'stock_future':
         o = ((daily or {}).get((raw.get('product'), raw.get('contract_month'))) or {}).get('一般')
         if not o:
             return WAIT_DAILY, None
+        if o.get('date') != day.strftime('%Y%m%d'):
+            return '期交所日報的日期和結算日不同', None
         diff = [k for k in ab.OHLC + ('volume',) if o.get(k) is None or raw.get(k) != o[k]]
         return (f'和期交所日報不同（{"、".join(diff)}），收盤不能確認', None) if diff else (None, o['last'])
     return None, None
@@ -482,7 +523,7 @@ def fetch_bars(runner, day, need, folder):
         except Exception as e:
             runner.log('warn', 'taifex_daily_failed', error=ab.redact(e)[:160])
     for k in todo:
-        why, px = completeness(raws[k], day, daily) if k in raws else ('15:00 以前沒有留下日盤資料', None)
+        why, px = completeness(raws[k], day, daily, k) if k in raws else ('15:00 以前沒有留下日盤資料', None)
         if why:
             lack[k] = why
         else:
@@ -499,12 +540,12 @@ def run_day(runner, day):
     if str(day) in ab.load_json(os.path.join(cfg['data_dir'], 'ledger.json'), {}):
         raise ab.ArenaError('這一天已經確認過，不重算')
     g, tok = cfg['github'], os.environ.get('ARENA_GITHUB_TOKEN', '')
-    allp = {}
+    allp, sf = {}, ab.stock_futures_list(cfg['sf_list'])
     for ai in cfg['ais']:
         paths = [f'{day}/{ai}.md', f'{day}/{ai}_v2.md'] if g.get('mode') == 'live' else [f'test/arena-bridge/{day}/{ai}_v{v}.md' for v in (1, 2)]
         hist = [x for p in paths for x in history(g['repo'], g['branch'], p, day, token=tok)]
         v1, v2 = pick_versions(hist)
-        allp[ai] = dict(v1=v1, v2=v2, late=late(hist, v1, v2), orders=orders_from(v1, v2), only=orders_from(v1, None))
+        allp[ai] = dict(v1=v1, v2=v2, late=late(hist, v1, v2), orders=orders_from(v1, v2, ai, sf), only=orders_from(v1, None, ai, sf))
     folder = os.path.join(cfg['data_dir'], str(day))
     need = sorted({(o['sec'], o['code']) for v in allp.values() for o in v['orders'][0] + v['only'][0]})
     saved, lack = fetch_bars(runner, day, need, folder)

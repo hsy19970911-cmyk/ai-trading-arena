@@ -29,6 +29,7 @@ SECRET_ENV = list(KEY_ENV.values()) + ['FUGLE_API_KEY', 'ARENA_GITHUB_TOKEN']
 STALE = {'index_future': 120, 'micro_future': 120, 'stock_future': 300, 'stock': 180}
 SILENT_MAX = {'index_future': 120, 'micro_future': 60, 'stock_future': 180, 'stock': 180}   # 這個商品自己超過幾秒沒有任何更新＝中斷
 CUTOFF_MARGIN = 15                   # 截止前幾秒就不再送出，避免送達時已經超過
+CLOCK_TOLERANCE = 5                  # 行情時間比電腦時間晚：這個秒數以內算時鐘小誤差（標 clock_skew，不算即時），超過就整筆不用
 FEED_DEAD = 15                       # 旁路檔超過幾秒沒更新＝看盤程式或旁路停了
 V1_OPEN, V1_END, V2_OPEN, V2_END = '08:00', '08:30', '09:21', '09:30'   # 09:21：等 09:15–09:20 那根 5 分 K 走完
 WINDOWS = {1: (V1_OPEN, V1_END), 2: (V2_OPEN, V2_END)}                    # 交卷時段只看版本，呼叫的人不能改
@@ -384,7 +385,7 @@ def daily_rows(records, day):
         d, mon = re.sub(r'\D', '', str(r.get('Date', ''))), str(r.get('ContractMonth(Week)', '')).strip()
         if d == day.strftime('%Y%m%d') and re.fullmatch(r'\d{6}', mon):
             rows.setdefault((str(r.get('Contract', '')).strip(), mon), {})[str(r.get('TradingSession', '')).strip()] = \
-                {k.lower(): f(r.get(k)) for k in ('Open', 'High', 'Low', 'Last', 'Volume')}
+                dict({k.lower(): f(r.get(k)) for k in ('Open', 'High', 'Low', 'Last', 'Volume')}, date=d)
     return rows
 
 
@@ -421,10 +422,13 @@ def verify_code(cfg, code, fetch=http_json, clock=now_tw):
     if t.get('result') != 'captured':
         raise ArenaError(f'{code} 沒有試訂成功的紀錄（{t.get("result", "還沒試")}）')
     day = datetime.fromtimestamp(t['at'], TW)
-    if day > clock() + timedelta(seconds=5):
+    if day > clock() + timedelta(seconds=CLOCK_TOLERANCE):
         raise ArenaError('試訂時間在未來，請檢查電腦時鐘')
     if day.weekday() >= 5 or not '13:50' <= day.strftime('%H:%M') < '14:55':
         raise ArenaError('要用交易日 13:50～14:50 試訂的結果比對')
+    got = t['quote'].get('quoted_at')
+    if not got or not t.get('started_at') or got < t['started_at'] or datetime.fromtimestamp(got, TW).date() != day.date():
+        raise ArenaError('報價不是這次試訂之後、當天收到的，請重新試訂')
     prod, mon, d = match_daily(t['quote'], fetch(TAIFEX_DAILY, timeout=60), day.date())
     e = dict(code=code, name=t['quote']['name'], product=prod, month=mon, approved=False,
              evidence=dict(source='期交所每日行情', product=prod, month=mon, date=d, quote=t['quote'],
@@ -472,7 +476,7 @@ class CapitalTap:
         if not j:
             raise ArenaError('沒有群益旁路檔（arena_tap 還沒安裝或沒開看盤程式）')
         age = time.time() - (j.get('written_at') or 0)
-        if age < -5:
+        if age < -CLOCK_TOLERANCE:
             raise ArenaError('群益旁路檔的時間在未來，請檢查電腦時鐘')
         if age > FEED_DEAD:
             raise ArenaError(f'群益旁路檔已 {int(age)} 秒沒更新')
@@ -546,7 +550,7 @@ class Fugle:
                  source_ts=ts / 1e6 if num(ts) else None, received_ts=got, m1=m1)
         got_v, tot = sum(b[5] for b in m1), num(r['volume'])
         r['volume_ok'] = bool(tot and got_v and any(abs(got_v / tot / u - 1) < 1e-9 for u in (1, 1000, .001)))   # 張、股單位都接受，但要完全相等
-        r['closed'] = q.get('isClose') is True
+        r['closed'], r['date'] = q.get('isClose') is True, q.get('date')
         if not r['last']:
             r['error'] = '沒有成交價'
         return r
@@ -566,22 +570,29 @@ class Fugle:
 # ---------------- 快照（四家共用） ----------------
 def bad_bars(m1, ts):
     for t, o, h, l, c, v in (b[:6] for b in m1):
-        if t > ts + 5:
+        if t > ts + CLOCK_TOLERANCE:
             return 'K 線時間在未來'
         if not all(num(x) for x in (o, h, l, c)) or not l <= min(o, c) <= max(o, c) <= h or v < 0:
             return 'K 線的價格或量不合理'
     return None
 
 
+def clock_lead(raw, ts):
+    """這筆行情的時間（來源、更新、收到、最後一根 K 棒）最多比電腦時間晚幾秒；沒有比較晚就是 0。"""
+    lead = max([raw.get(k) or 0 for k in ('source_ts', 'feed_ts', 'received_ts')] + [b[0] for b in raw['m1']]) - ts
+    return round(lead, 3) if lead > .001 else 0
+
+
 def finish(raw, now, trading):
     """原始行情 → 對外格式。狀態：
-    fresh 即時｜no_recent_trade 有連線但一陣子沒成交｜outage 行情中斷｜missing 當盤有缺資料｜stale 過期或無法判斷
+    fresh 即時｜clock_skew 時間比電腦晚一點點（容忍值以內），不當即時｜no_recent_trade 有連線但一陣子沒成交｜outage 行情中斷｜missing 當盤有缺資料｜stale 過期或無法判斷
     closed 非交易時段｜unavailable 沒有資料。只有 fresh 的 usable 是 true。"""
     ts = now.timestamp()
     r = {k: v for k, v in raw.items() if k not in ('m1', 'cover', 'source_ts', 'received_ts', 'feed_ts', 'since', 'closed', 'volume_ok')}
     src, feed, m1 = raw.get('source_ts'), raw.get('feed_ts'), sorted(raw['m1'])
     age = None if src is None else round(ts - src, 1)
-    err = bad_bars(m1, ts) or ('行情時間比電腦時間還晚，請檢查電腦時鐘' if max(src or 0, feed or 0, raw.get('received_ts') or 0) > ts + 5 else None)
+    lead = clock_lead(raw, ts)
+    err = bad_bars(m1, ts) or ('行情時間比電腦時間還晚，請檢查電腦時鐘' if lead > CLOCK_TOLERANCE else None)
     if err and not raw['error']:                                  # 時間或數字不合理：整筆不用
         r['error'], m1 = err, []
         r.update({k: None for k in ('last', 'ref', 'open', 'high', 'low', 'bid', 'ask', 'volume')})
@@ -601,6 +612,8 @@ def finish(raw, now, trading):
         st = 'closed'
     elif age is None or feed is None:
         st = 'stale'
+    elif lead:
+        st = 'clock_skew'; r['error'] = f'行情時間比電腦時間晚 {lead} 秒，請同步電腦時鐘'
     elif ts - feed > SILENT_MAX[raw['kind']]:
         st = 'outage'
     elif count['outage'] or count['missing']:
@@ -611,7 +624,7 @@ def finish(raw, now, trading):
         st = 'fresh'
     r['first_bar'] = iso(rows[0][0]) if rows else None
     r.update(status=st, usable=st == 'fresh', source_time=iso(src), received_time=iso(raw.get('received_ts')), feed_time=iso(feed),
-             age_seconds=age, minutes=count, bars_1m=show_bars(rows[-45:], 1), bars_5m=show_bars(bars5(rows, ts, states)[-60:], 5))
+             age_seconds=age, clock_lead_seconds=lead, minutes=count, bars_1m=show_bars(rows[-45:], 1), bars_5m=show_bars(bars5(rows, ts, states)[-60:], 5))
     return r
 
 
@@ -620,8 +633,8 @@ def digest(obj):
 
 
 class Market:
-    def __init__(self, cfg, calendar, log, watch=None, tap=None, fugle=None, clock=now_tw):
-        self.cfg, self.cal, self.log, self.clock = cfg, calendar, log, clock
+    def __init__(self, cfg, calendar, log, watch=None, tap=None, fugle=None, clock=now_tw, sleep=time.sleep):
+        self.cfg, self.cal, self.log, self.clock, self.sleep = cfg, calendar, log, clock, sleep
         self.watch = watch or WatchTx(cfg['watch_url'])
         self.tap = tap or CapitalTap(cfg['feed_dir'])
         self.fugle = fugle or Fugle()
@@ -666,10 +679,15 @@ class Market:
             except Exception as e:
                 overseas = []; self.log('warn', 'overseas_unavailable', reason=redact(e)[:160])
             now = self.clock()
+            lead = max(clock_lead(r, now.timestamp()) for r in raws)
+            waited = lead if 0 < lead <= CLOCK_TOLERANCE else 0
+            if waited:                                            # 等電腦時間追上再判斷；追不上就會標 clock_skew
+                self.sleep(waited + .01); now = self.clock()
             body = dict(schema=1, as_of=now.isoformat(timespec='seconds'), timezone='Asia/Taipei',
                         trading_day=self.cal.is_trading_day(now.date()),
                         bar_time='start 含、end 不含；5 分 K 只列已經走完、而且五分鐘資料都完整的，缺的時段不可自己補',
                         rule='usable=false 的行情不可當成即時價；TMF 是微台，TX 是大台，不可互相代替；ref 是 source_time 那一天的前一日收盤，盤前看到的 last 是上一個交易日的收盤',
+                        time_limits=dict(future_tolerance_seconds=CLOCK_TOLERANCE, waited_seconds=waited, stale_seconds=STALE, silent_seconds=SILENT_MAX),
                         quotes=[finish(r, now, self.cal.is_trading_day) for r in raws], overseas=overseas)
             h = digest(body)
             snap = dict(snapshot_id=f'{now:%Y%m%dT%H%M%S}-{h[:8]}', sha256=h, **body)
@@ -703,6 +721,15 @@ FIELDS = ('條件', '動作', '停損', '出場', '失效條件', '理由', '代
 def head(text, name):
     m = re.search(rf'^\s*{name}\s*[:：]\s*(.*)$', text, re.M)
     return m[1].strip() if m else None
+
+
+def version_of(text):
+    """作業標頭的版本：1、2，或 None（沒寫、看不懂、兩個都寫）。submission_check.py 有一份相同規則，測試會比對兩邊。"""
+    v = head(text or '', '版本') or ''
+    m = re.match(r'(?:第|[vV])?\s*([一二12１２])\s*(?:版|$|(?=[\s(（]))(.*)$', v)
+    if not m or re.search(r'[/／、或]\s*(?:第|[vV])?\s*[一二12１２]\s*(?:版|$)', m[2]):
+        return None
+    return 1 if m[1] in '一1１' else 2
 
 
 def parse_plan(text):
@@ -766,8 +793,7 @@ def leak_check(text):
 def validate_plan(text, ai, version, day, sf=None):
     """回傳不合格的原因；空的才可以交。sf：有股期的股票清單，None 表示不檢查這一項。"""
     e = leak_check(text)
-    v = head(text, '版本') or ''
-    if not (('一' in v or '1' in v) if version == 1 else ('二' in v or '2' in v)):
+    if version_of(text) != version:
         e.append(f'版本要寫第{"一" if version == 1 else "二"}版')
     d = re.findall(r'(\d{4})\D(\d{1,2})\D(\d{1,2})', head(text, '日期') or '')
     if not any(tuple(map(int, x)) == (day.year, day.month, day.day) for x in d):
@@ -1013,7 +1039,8 @@ class Submitter:
 
 # ---------------- 四家 AI ----------------
 def ask_ai(ai, cfg, prompt, fetch=http_json):
-    c = cfg['ais'][ai]
+    c, guard = cfg['ais'][ai], cfg.get('_guard')                  # guard：每次真的送出前（含重試）重查行情授權
+    send = fetch if guard is None else lambda *a, **k: fetch(*a, before=guard, **k)
     if ai != 'gemini' and not c.get('allow_paid'):
         raise ArenaError(f'{AIS[ai]} 要付費 API，主辦人還沒同意（allow_paid=false）')
     key = os.environ.get(KEY_ENV[ai], '').strip()
@@ -1021,19 +1048,19 @@ def ask_ai(ai, cfg, prompt, fetch=http_json):
         raise ArenaError(f'沒有設定 {KEY_ENV[ai]}')
     m, msg = c['model'], [{'role': 'user', 'content': prompt}]
     if ai == 'gemini':
-        d = fetch(f'https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent', {'x-goog-api-key': key},
+        d = send(f'https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent', {'x-goog-api-key': key},
                   {'contents': [{'parts': [{'text': prompt}]}], 'generationConfig': {'maxOutputTokens': 8192}}, timeout=120)
         return ''.join(p.get('text', '') for p in d['candidates'][0]['content']['parts'] if not p.get('thought'))
     if ai == 'gpt':
-        d = fetch('https://api.openai.com/v1/responses', {'Authorization': 'Bearer ' + key},
+        d = send('https://api.openai.com/v1/responses', {'Authorization': 'Bearer ' + key},
                   {'model': m, 'input': prompt, 'max_output_tokens': 8192, 'store': False}, timeout=120)
         return ''.join(x.get('text', '') for o in d['output'] if o.get('type') == 'message'
                        for x in o.get('content', []) if x.get('type') == 'output_text')
     if ai == 'muse':
-        d = fetch('https://api.meta.ai/v1/chat/completions', {'Authorization': 'Bearer ' + key},
+        d = send('https://api.meta.ai/v1/chat/completions', {'Authorization': 'Bearer ' + key},
                   {'model': m, 'messages': msg, 'max_completion_tokens': 8192}, timeout=120)
         return d['choices'][0]['message']['content']
-    d = fetch('https://api.anthropic.com/v1/messages', {'x-api-key': key, 'anthropic-version': '2023-06-01'},
+    d = send('https://api.anthropic.com/v1/messages', {'x-api-key': key, 'anthropic-version': '2023-06-01'},
               {'model': m, 'max_tokens': 8192, 'messages': msg}, timeout=120)
     return ''.join(p.get('text', '') for p in d['content'] if p.get('type') == 'text')
 
@@ -1072,7 +1099,6 @@ class Runner:
         self.next_try, self.said, self.busy = {}, set(), {}
         self.snap_lock, self.state_lock = threading.Lock(), threading.Lock()
         self.patience = 2                                         # 每輪最多等各家幾秒；沒做完的留在背景，不擋別家
-        self.share = cfg.get('allow_ai_market_data') is True      # 預設不把行情給外部 AI
 
     def dir(self, day, *p):
         return os.path.join(self.cfg['data_dir'], day.isoformat(), *p)
@@ -1080,6 +1106,38 @@ class Runner:
     def once(self, key, level, event, **kw):
         if key not in self.said:
             self.said.add(key); self.log(level, event, **kw)
+
+    def share(self):
+        """現在可不可以把行情給外部 AI。每次都重讀設定檔，所以執行中改成 false 也會立刻生效；讀不到就當成不可以。"""
+        if self.cfg.get('allow_ai_market_data') is not True:
+            return False
+        p = self.cfg.get('_path')
+        return True if not p else (load_json(p, None) or {}).get('allow_ai_market_data') is True
+
+    def prompt(self, ai, version, day, own):
+        """回傳 (提示詞, 有沒有含行情)。沒授權時一律重新產生，絕不讀以前存的檔案，並把舊檔蓋掉。"""
+        base = self.dir(day, f'{ai}_v{version}'); path, meta = base + '_prompt.md', base + '_prompt.json'
+        os.makedirs(self.dir(day), exist_ok=True)
+        snap, shared = self.frozen(version, day), self.share()
+        if shared and load_json(meta, {}).get('market_data') is True:
+            try:
+                with open(path, encoding='utf-8') as f:
+                    return f.read(), True
+            except OSError:
+                pass
+        text = make_prompt(ai, version, day, self.rules(), snap if shared else None, own, self.market.extra(own) if own and shared else ())
+        if not shared and '內容含有原始行情' in leak_check(text):
+            raise ArenaError('提示詞含有原始行情，但行情授權沒開，不送出')
+        try:
+            with open(path, encoding='utf-8') as f:
+                same = f.read() == text
+        except OSError:
+            same = False
+        if not same:
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write(text)
+        save_json(meta, {'market_data': shared, 'sha256': digest(text)})
+        return text, shared
 
     def rules(self):
         with open(self.cfg['rules_file'], encoding='utf-8') as f:
@@ -1106,20 +1164,19 @@ class Runner:
                     own = f.read()
             except OSError:
                 pass
-        snap = self.frozen(version, day)
-        if not os.path.exists(base + '_prompt.md'):
-            prompt = make_prompt(ai, version, day, self.rules(), snap if self.share else None, own, self.market.extra(own) if own and self.share else ())
-            os.makedirs(self.dir(day), exist_ok=True)
-            with open(base + '_prompt.md', 'w', encoding='utf-8') as f:
-                f.write(prompt)
-        with open(base + '_prompt.md', encoding='utf-8') as f:
-            prompt = f.read()
+        prompt, has_data = self.prompt(ai, version, day, own)
         if self.cfg['ais'][ai]['mode'] == 'api':
             if os.path.exists(base + '.md'):                      # 已經產生過、只差交出去：不重問、不換答案
                 with open(base + '.md', encoding='utf-8') as f:
                     text = f.read()
             else:
-                text = clean_reply(self.ask(ai, self.cfg, prompt))
+                if has_data and not self.share():                 # 產生之後授權被關掉：換成不含行情的
+                    prompt, has_data = self.prompt(ai, version, day, own)
+
+                def guard():
+                    if has_data and not self.share():
+                        raise ArenaError('行情授權已關閉，這份含行情的提示詞不送出')
+                text = clean_reply(self.ask(ai, dict(self.cfg, _guard=guard), prompt))
         else:
             box = os.path.join(self.cfg['inbox_dir'], day.isoformat(), f'{ai}_v{version}.md')
             if not os.path.exists(box):
@@ -1255,7 +1312,7 @@ def load_config(path=None):
         raise ArenaError('設定檔不能放金鑰，請改用環境變數')
     if cfg['github'].get('mode') not in ('test', 'live'):
         raise ArenaError('github.mode 只能是 test 或 live')
-    return scoped(cfg, cfg['github']['mode'])
+    return scoped(dict(cfg, _path=os.path.abspath(path)), cfg['github']['mode'])
 
 
 def probe(market):

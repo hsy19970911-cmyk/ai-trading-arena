@@ -597,7 +597,7 @@ class Verify(Base):
         ('TMF', '202702', '一般', '38050', '38250', '37950', '38150'), ('CCF', '202701', '一般', '82', '83', '81', '82.5'), ('CDF', '202701', '一般', '1', '1', '1', '1'))]
 
     def trial(self, o, h, l, x, hm='13:55', name='微台01'):
-        ab.save_json(os.path.join(self.cfg['feed_dir'], 'trials.json'), {'TM01': dict(at=ts(hm), result='captured', quote=dict(name=name, open=o, high=h, low=l, last=x))})
+        ab.save_json(os.path.join(self.cfg['feed_dir'], 'trials.json'), {'TM01': dict(at=ts(hm), started_at=ts(hm) - 5, result='captured', quote=dict(quoted_at=ts(hm), name=name, open=o, high=h, low=l, last=x))})
         return ab.verify_code(self.cfg, 'TM01', lambda *a, **k: self.REC, lambda: at('20:00'))
 
     def test_micro_verified_then_approved(self):
