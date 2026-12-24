@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """第三輪審核的回歸測試（A1–A9、B5、B6、C）。離線執行，不連網、不需要金鑰。"""
-import glob, inspect, json, os, pathlib, re, subprocess, sys, tempfile, threading, time, types, unittest
+import glob, inspect, json, os, pathlib, re, shutil, subprocess, sys, tempfile, threading, time, types, unittest
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
@@ -212,6 +212,7 @@ class A7(ForH):
         self.assertEqual((a['ready'], a['waiting'], b['ready']), (False, True, True))
 
 
+@unittest.skipUnless(shutil.which('git'), '需要 git')
 class A8A9(unittest.TestCase):
     """在暫存的 git repo 跑真正的 submission_check.py。"""
     def setUp(self):
@@ -226,7 +227,7 @@ class A8A9(unittest.TestCase):
         self.git('-c', f'user.name={who}', '-c', 'user.email=a@b', 'commit', '-qm', 'x', GIT_COMMITTER_DATE=w, GIT_AUTHOR_DATE=w)
 
     def row(self):
-        r = subprocess.run([sys.executable, '-I', os.path.join(REPO, '.github/scripts/submission_check.py'), '2026-12-28'], cwd=self.d, capture_output=True, text=True, encoding='utf-8')
+        r = subprocess.run([sys.executable, '-I', '-X', 'utf8', os.path.join(REPO, '.github/scripts/submission_check.py'), '2026-12-28'], cwd=self.d, capture_output=True, text=True, encoding='utf-8')
         self.assertEqual(r.returncode, 0, r.stderr)
         return [c.strip() for c in next(l for l in r.stdout.splitlines() if l.startswith('| GPT')).split('|')[2:-1]]
 
