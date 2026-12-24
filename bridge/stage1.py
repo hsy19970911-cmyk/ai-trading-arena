@@ -12,7 +12,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import arena_bridge as ab
 
-MIN_TESTS = 186                    # 少於這個數字＝測試沒有載入完整，不能算通過
+MIN_TESTS = 188                    # 少於這個數字＝測試沒有載入完整，不能算通過
 REPORT = os.path.join(HERE, 'stage1_report.txt')
 INFO = 'info'                      # 只是說明，不列入判定
 MARK = {True: '通過', False: '未過', None: '未驗', INFO: '－－'}
@@ -100,10 +100,10 @@ def holiday(now, extra, query=ab.holiday_json):
     """不管今天是不是週末，都真的連一次證交所。回傳 (報告列, 查到的資料或 None)。"""
     compat = []
     try:
-        j = query(ab.HOLIDAY_URL, lambda level, event, **k: compat.append(k.get('reason', event)))
+        j = query(ab.holiday_url(now.year), lambda level, event, **k: compat.append(k.get('reason', event)))
         p = ab.Calendar.parse(j)
         ok = bool(p['closed']) and now.year in p['years']
-        rows = [(ok, f'證交所實際查詢：{"成功" if ok else "有回應，但沒有今年的資料"}，{len(p["closed"])} 個休市日'),
+        rows = [(ok, f'證交所實際查詢：{"成功" if ok else "有回應，但不是今年的資料"}，{"、".join(map(str, p["years"]))} 年，{len(p["closed"])} 個休市日'),
                 (INFO, f'TLS：嚴格驗證沒過（{compat[-1]}），改用相容模式' if compat else 'TLS：通過嚴格憑證驗證')]
     except Exception as e:
         j, rows = None, [(False, f'證交所實際查詢：失敗，原因={e}')]
@@ -174,7 +174,7 @@ def close_rows(raws, fetch=ab.http_json):
             price = float(str(o['ClosingPrice']).replace(',', '')) if re.sub(r'\D', '', str(o['Date'])) in (f'{day.year - 1911}{day:%m%d}', f'{day:%Y%m%d}') else None
         except (KeyError, ValueError):
             price = None
-        official = '還沒有這一天的資料' if price is None else '相同' if price == last[4] else '不同'
+        official = '查不到' if err else '還沒有這一天的資料' if price is None else '相同' if price == last[4] else '不同'
         ok = False if hm != '13:30' or not same or official == '不同' else None if price is None else True
         out.append((ok, f'{c} 收盤驗證（{day:%m/%d}）：最後一根 K 線 {hm}，和報價{"相同" if same else "不同"}，和證交所正式收盤價：{official}'))
     return out + ([(INFO, f'證交所每日收盤資料查不到：{err}')] if err else [])

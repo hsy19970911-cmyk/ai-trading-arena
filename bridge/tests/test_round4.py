@@ -199,7 +199,7 @@ class N8Clock(T.Base):
 
 class HolidayTls(T.Base):
     """證交所憑證：先嚴格，只有確認缺 SKI 才用相容模式。"""
-    def go(self, reason, url=ab.HOLIDAY_URL):
+    def go(self, reason, url=ab.holiday_url(2026)):
         logs, got = [], []
         def strict(u, *a, **k):
             if reason: raise ab.CertError('www.twse.com.tw', reason)
@@ -211,22 +211,22 @@ class HolidayTls(T.Base):
 
     def test_strict_first_and_only_missing_ski_falls_back(self):
         self.assertEqual(self.go(None), ('strict', [], []))
-        self.assertEqual(self.go(ab.NO_SKI), ('compat', [ab.HOLIDAY_URL], [('tls_compat', ab.NO_SKI)]))
+        self.assertEqual(self.go(ab.NO_SKI), ('compat', [ab.holiday_url(2026)], [('tls_compat', ab.NO_SKI)]))
         for why in ('certificate has expired', 'unable to get local issuer certificate', 'Missing Authority Key Identifier', 'self-signed certificate', "Hostname mismatch, certificate is not valid for 'www.twse.com.tw'."):
             self.assertEqual(self.go(why), (why, [], []))
         u = 'https://www.twse.com.tw/other'; self.assertEqual(self.go(ab.NO_SKI, u), (ab.NO_SKI, [], []))
 
     def test_compat_mode_is_narrow(self):
         c = ab.compat_context(); self.assertEqual((c.verify_mode, c.check_hostname, c.verify_flags & ssl.VERIFY_X509_STRICT), (ssl.CERT_REQUIRED, True, 0))
-        self.assertTrue(ab.HOLIDAY_URL.startswith('https://www.twse.com.tw/'))
+        self.assertTrue(ab.holiday_url(2026).startswith('https://www.twse.com.tw/'))
         with mock.patch.object(ab.urllib.request, 'build_opener', side_effect=AssertionError('不該連線')):
-            for u in ('http://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?response=json', 'https://www.twse.com.tw/', 'https://api.github.com/', ab.HOLIDAY_URL + '&x=1'):
+            for u in ('http://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?response=json', 'https://www.twse.com.tw/', 'https://api.github.com/', ab.holiday_url(2026) + '&x=1'):
                 with self.assertRaisesRegex(ab.ArenaError, '只限'): ab._compat_get(u)
         seen = []
         def build(*h):
             self.assertTrue(any(isinstance(x, ab._NoRedirect) for x in h))
             return T.types.SimpleNamespace(open=lambda req, timeout: (seen.append((req.get_method(), dict(req.headers))), io.BytesIO(b'{}'))[1])
-        with mock.patch.object(ab.urllib.request, 'build_opener', build), mock.patch.dict(os.environ, FUGLE_API_KEY='k' * 20): self.assertEqual(ab._compat_get(ab.HOLIDAY_URL), {})
+        with mock.patch.object(ab.urllib.request, 'build_opener', build), mock.patch.dict(os.environ, FUGLE_API_KEY='k' * 20): self.assertEqual(ab._compat_get(ab.holiday_url(2026)), {})
         self.assertEqual(seen[0][0], 'GET'); self.assertNotIn('k' * 20, str(seen)); self.assertEqual(set(seen[0][1]), {'Accept', 'User-agent'})
 
     def test_cert_error_not_retried_and_never_relaxed_elsewhere(self):

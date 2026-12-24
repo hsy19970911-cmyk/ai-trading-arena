@@ -154,7 +154,18 @@ def http_json(url, headers=None, payload=None, method=None, timeout=20, tries=3,
 
 
 # ---------------- 交易日 ----------------
-HOLIDAY_URL = 'https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?response=json'
+HOLIDAY_BASE = 'https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?response=json&date='
+
+
+def holiday_url(year):
+    """一定要指定年度：證交所年底前就把預設換成明年的表（12/25 在主辦人電腦實際遇到）。"""
+    return f'{HOLIDAY_BASE}{year:04d}0101'
+
+
+def is_holiday_url(url):
+    return re.fullmatch(re.escape(HOLIDAY_BASE) + r'20\d\d0101', url, re.ASCII) is not None
+
+
 NO_SKI = 'Missing Subject Key Identifier'
 
 
@@ -166,8 +177,8 @@ def compat_context():
 
 
 def _compat_get(url):
-    """相容模式：只能 GET 證交所公開休市日這一個網址，不帶任何金鑰，也不跟著轉址。"""
-    if url != HOLIDAY_URL:
+    """相容模式：只能 GET 證交所公開休市日的網址（只有年度可以變），不帶任何金鑰，也不跟著轉址。"""
+    if not is_holiday_url(url):
         raise ArenaError('相容模式只限證交所休市日查詢')
     op = urllib.request.build_opener(urllib.request.HTTPSHandler(context=compat_context()), _NoRedirect())
     try:
@@ -183,7 +194,7 @@ def holiday_json(url, log=lambda *a, **k: None):
     try:
         return http_json(url)
     except CertError as e:
-        if e.reason != NO_SKI or url != HOLIDAY_URL:
+        if e.reason != NO_SKI or not is_holiday_url(url):
             raise
         log('warn', 'tls_compat', host='www.twse.com.tw', reason=e.reason, relaxed='VERIFY_X509_STRICT')
         return _compat_get(url)
@@ -191,8 +202,6 @@ def holiday_json(url, log=lambda *a, **k: None):
 
 class Calendar:
     """證交所休市日，每天重查。當天查不到就回傳 None（不確定），不沿用前幾天的舊資料；排程一律停止。"""
-    URL = HOLIDAY_URL
-
     def __init__(self, cache, extra_closed=(), fetch=None, log=lambda *a, **k: None, clock=now_tw):
         fetch = fetch or (lambda url: holiday_json(url, log))
         self.cache, self.extra, self.fetch, self.log, self.clock = cache, set(extra_closed), fetch, log, clock
@@ -223,7 +232,7 @@ class Calendar:
             if time.time() - self.tried > 60:
                 self.tried = time.time()
                 try:
-                    p = self.parse(self.fetch(self.URL))
+                    p = self.parse(self.fetch(holiday_url(self.clock().year)))
                     if p['closed']:
                         c = dict(p, fetched=today); save_json(self.cache, c)
                 except Exception as e:                            # 斷線、格式變了都一樣：不確定

@@ -115,7 +115,7 @@ class C6Close(unittest.TestCase):
         self.assertIs(self.go('14:30')[0][0], False); self.assertIn('14:30', self.go('14:30')[0][1]); self.assertIs(self.go('13:25')[0][0], False)
         self.assertIs(self.go(j=[dict(self.J[0], ClosingPrice='99')])[0][0], False)
         for j in ([], [dict(self.J[0], Date='1151225')], [dict(self.J[0], ClosingPrice='--')], [{'Code': '2303'}]): self.assertIsNone(self.go(j=j)[0][0])
-        r = self.go(j='err'); self.assertIsNone(r[0][0]); self.assertIn('憑證', r[1][1])                      # 嚴格憑證失敗就是未驗，不放寬
+        r = self.go(j='err'); self.assertIsNone(r[0][0]); self.assertIn('查不到', r[0][1]); self.assertIn('憑證', r[1][1])                      # 嚴格憑證失敗就是未驗，不放寬
         self.assertEqual(self.go(source_ts=ts('10:00'))[0][0], stage1.INFO)
 
 
@@ -125,12 +125,23 @@ class B2Holiday(unittest.TestCase):
     def test_weekend_still_queries_and_says_so(self):
         n = []; sat = datetime(2026, 12, 26, 10, tzinfo=ab.TW)
         def q(u, log): n.append(u); return self.J
-        rows, j = stage1.holiday(sat, [], q); self.assertEqual((n, rows[0][0]), ([ab.HOLIDAY_URL], True)); self.assertIn('嚴格憑證驗證', rows[1][1]); self.assertIn('週末，沒有用到證交所', rows[2][1])
+        rows, j = stage1.holiday(sat, [], q); self.assertEqual((n, rows[0][0]), ([ab.holiday_url(2026)], True)); self.assertIn('嚴格憑證驗證', rows[1][1]); self.assertIn('週末，沒有用到證交所', rows[2][1])
         self.assertIn('extra_closed，沒有用到', stage1.holiday(at('10:00'), [str(DAY)], q)[0][-1][1]); self.assertIn('證交所休市日清單', stage1.holiday(at('10:00'), [], q)[0][-1][1])
 
     def test_weekend_failure_is_not_hidden(self):
         def q(u, log): raise ab.ArenaError('斷線')
         rows, j = stage1.holiday(datetime(2026, 12, 26, 10, tzinfo=ab.TW), [], q); self.assertIs(rows[0][0], False); self.assertIn('斷線', rows[0][1]); self.assertIsNone(j); self.assertEqual(stage1.verdict(rows)[0], 1)
+
+    def test_asks_for_this_year(self):
+        """真實 Windows 發生過：12/25 不指定年度，證交所給的是 2027 年的表（26 個休市日）。"""
+        got = []; tmp = T.tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        def site(url): got.append(url); return self.J if url.endswith('&date=20260101') else {'data': [['2027-01-01', '元旦']]}
+        c = ab.Calendar(os.path.join(tmp.name, 'h.json'), fetch=site, clock=lambda: datetime(2026, 12, 25, 3, tzinfo=ab.TW)); self.assertIs(c.is_trading_day(date(2026, 12, 25)), False); self.assertIs(c.is_trading_day(date(2026, 12, 24)), True)
+        rows, _ = stage1.holiday(datetime(2026, 12, 25, 3, tzinfo=ab.TW), [], lambda u, log: site(u)); self.assertIs(rows[0][0], True); self.assertTrue(all(u == ab.holiday_url(2026) for u in got))
+
+    def test_url_rule_only_varies_by_year(self):
+        u = ab.holiday_url(2026); self.assertTrue(ab.is_holiday_url(u) and ab.is_holiday_url(ab.holiday_url(2027)))
+        for x in (u + '&x=1', u.replace('https', 'http'), u.replace('0101', '0102'), u.replace('www.twse.com.tw', 'www.twse.com.tw.evil.example'), u[:-8] + '２０２６0101', u + '\n', ab.HOLIDAY_BASE): self.assertFalse(ab.is_holiday_url(x), x)
 
     def test_compat_and_wrong_year_reported(self):
         def q(u, log): log('warn', 'tls_compat', reason=ab.NO_SKI); return self.J
