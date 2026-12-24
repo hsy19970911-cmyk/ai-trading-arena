@@ -600,7 +600,7 @@ def finish(raw, now, trading):
     ses = session_of(raw['kind'], ts) if live else session_of(raw['kind'], m1[-1][0]) if m1 else None
     states, rows = {}, []
     if ses:
-        upto = min(ses[1], (min(ts, feed or ts) if live else ses[1]) // 60 * 60)
+        upto = min(ses[1], (min(ts, feed or ts) if live else ts) // 60 * 60)
         states = minute_states(m1, raw.get('cover'), max(ses[0], raw.get('since') or 0), upto)
         rows = [b for b in m1 if ses[0] <= b[0] <= ses[1] and b[0] + 60 <= ts]
     count = {k: sum(v == k for v in states.values()) for k in ('trade', 'no_trade', 'outage', 'missing')}

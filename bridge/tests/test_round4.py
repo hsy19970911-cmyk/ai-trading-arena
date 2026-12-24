@@ -207,6 +207,32 @@ class Stage1(T.Base):
         sub = ab.Submitter(self.cfg, quiet, clock=lambda: at('08:10'), api=api, sleep=quiet); out = stage1.github(self.cfg, sub)
         self.assertTrue(all(ok for ok, _ in out), out); self.assertEqual(len(gh.puts), 8); self.assertTrue(all(p.startswith('test/arena-bridge/') for p in gh.puts))
 
+    def test_ctrl_v_paste_works(self):
+        """真實 Windows 發生過：按 Ctrl+V 只收到 \\x16，兩把鑰匙都變成無效內容送出去。"""
+        tok = 'github_pat_' + 'A' * 82
+        def read(keys, clip=tok + '\r\n'):
+            it = iter(keys); return stage1.read_hidden('', lambda: next(it), lambda: clip)
+        with mock.patch('builtins.print'):
+            self.assertEqual(read('\x16\r'), tok); self.assertEqual(read(tok + '\r'), tok)                 # Ctrl+V、滑鼠右鍵
+            self.assertEqual(read('\x16\r', ''), ''); self.assertEqual(read('\xe0Rab\bc\r'), 'ac')
+
+    def test_wrong_secret_is_never_used(self):
+        tok, key = 'github_pat_' + 'A' * 82, 'k' * 40
+        with mock.patch.dict(os.environ), mock.patch('builtins.print') as out:
+            for n in ('ARENA_GITHUB_TOKEN', 'FUGLE_API_KEY'): os.environ.pop(n, None)
+            for name, seq, want in (('ARENA_GITHUB_TOKEN', ['x', key, tok], tok), ('FUGLE_API_KEY', [tok, '短', key], key), ('X', [''], None)):
+                it = iter(seq); self.assertEqual(stage1.ask(name, '', lambda p: next(it)), want is not None); self.assertEqual(os.environ.get(name), want)
+            self.assertNotIn(tok, str(out.mock_calls)); self.assertNotIn(key, str(out.mock_calls))
+
+    def test_holiday_failure_reason_shown(self):
+        cal = Cal(); cal.is_trading_day = lambda d: None
+        w = T.types.SimpleNamespace(tx=lambda: raw('index_future', src=ts('10:00') - 1) | {'id': 'TX'}, overseas=lambda: [])
+        out = str(stage1.quotes(ab.Market(self.cfg, cal, quiet, watch=w, fugle=Stocks(lambda: ts('10:00') - 1), clock=lambda: at('10:00')), ['憑證錯誤'])); self.assertIn('原因=憑證錯誤', out); self.assertIn('先當成非交易時段', out)
+
+    def test_future_minutes_not_counted_missing(self):
+        r = ab.finish(raw('index_future', src=ts('10:00') - 1, m1=[[int(ts('09:58')), 1, 1, 1, 1, 1], [int(ts('09:59')), 1, 1, 1, 1, 1]]) | {'since': ts('09:58'), 'cover': None}, at('10:00'), lambda d: None)
+        self.assertEqual((r['status'], r['minutes']['missing']), ('closed', 0))
+
     def test_quotes_report_has_no_price(self):
         w = T.types.SimpleNamespace(tx=lambda: raw('index_future', src=ts('10:00') - 1, last=38123.0) | {'id': 'TX'}, overseas=lambda: [])
         mk = ab.Market(self.cfg, Cal(), quiet, watch=w, fugle=Stocks(lambda: ts('10:00') - 1), clock=lambda: at('10:00')); out = stage1.quotes(mk)

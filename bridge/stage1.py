@@ -41,28 +41,87 @@ def github(cfg, sub=None):
     return out
 
 
-def quotes(market):
+def quotes(market, why=()):
     """只報狀態，不印價格。微台、個股期要第二階段才有，這裡不列入通過與否。"""
     s, out = market.build(), []
-    out.append((s['trading_day'] is not None, f'證交所休市日查詢：{ {True: "今天是交易日", False: "今天休市", None: "查不到"}[s["trading_day"]] }'))
+    out.append((s['trading_day'] is not None, f'證交所休市日查詢：{ {True: "今天是交易日", False: "今天休市", None: "查不到"}[s["trading_day"]] }' + (f'，原因={why[-1]}' if s['trading_day'] is None and why else '')))
     for q in s['quotes']:
         x = f'{q["id"]} 狀態={q["status"]} 行情時間={q["source_time"]} 1分K={len(q["bars_1m"])} 5分K={len(q["bars_5m"])} 第一根={(q["first_bar"] or "-")[11:16]} 時間超前={q["clock_lead_seconds"]}秒'
         x += f' 缺資料分鐘={q["minutes"]["missing"] + q["minutes"]["outage"]}' + (f' 原因={q["error"]}' if q['error'] else '')
+        if q['status'] == 'closed' and s['trading_day'] is None:
+            x += '（休市日查不到，所以先當成非交易時段）'
         later = q['kind'] in ('micro_future', 'stock_future')
         out.append((None if later else q['status'] in ('fresh', 'closed') and q['last'] is not None, ('（第二階段才測）' if later else '') + x))
     out.append((None, '盤中即時性：' + ('現股、大台都是 fresh' if all(q['usable'] for q in s['quotes'] if q['kind'] in ('index_future', 'stock')) else '還沒驗證，要在交易日 09:05～13:20 再跑一次')))
     return out
 
 
-def ask(name, label):
-    if not os.environ.get(name, '').strip():
+def clipboard():
+    """只有使用者按 Ctrl+V 時才會讀剪貼簿。"""
+    try:
+        import tkinter
+        w = tkinter.Tk(); w.withdraw()
         try:
-            v = getpass.getpass(f'{label}（貼上後按 Enter，畫面不會顯示；沒有就直接按 Enter 略過）：').strip()
+            return w.clipboard_get()
+        finally:
+            w.destroy()
+    except Exception:
+        return ''
+
+
+def read_hidden(prompt, getch=None, clip=clipboard):
+    """隱藏輸入。Windows 內建的 getpass 按 Ctrl+V 只會收到一個控制字元，貼不進去，所以自己處理。"""
+    if getch is None:
+        if os.name != 'nt' or not sys.stdin.isatty():
+            return re.sub(r'[\x00-\x20\x7f]', '', getpass.getpass(prompt))
+        import msvcrt
+        getch = msvcrt.getwch
+    print(prompt, end='', flush=True)
+    v = ''
+    while True:
+        c = getch()
+        if c in '\r\n':
+            break
+        if c == '\x03':
+            raise KeyboardInterrupt
+        if c in '\x00\xe0':                                       # 方向鍵、Insert 等會送兩個字元，第二個丟掉
+            getch()
+        elif c == '\x16':
+            v += clip()
+        else:
+            v = v[:-1] if c == '\b' else v + c
+    print()
+    return re.sub(r'[\x00-\x20\x7f]', '', v)
+
+
+def wrong(name, v):
+    """明顯不對的內容不送出去，也避免把 GitHub Token 送到富果。"""
+    gh = v.startswith(('github_pat_', 'ghp_'))
+    if name == 'ARENA_GITHUB_TOKEN':
+        return '' if gh and len(v) >= 40 and v.isascii() else '這不是完整的 GitHub Token（開頭要是 github_pat_）'
+    if gh:
+        return '這是 GitHub Token，不是富果的 API Key'
+    return '' if len(v) >= 16 and v.isascii() else '太短或含有中文，不像 API Key'
+
+
+def ask(name, label, read=read_hidden):
+    if os.environ.get(name, '').strip():
+        return True
+    for _ in range(5):
+        try:
+            v = read(f'{label}（按 Ctrl+V 或滑鼠右鍵貼上，再按 Enter；畫面不會顯示；沒有就直接按 Enter 略過）：')
         except EOFError:
             v = ''
-        if v:
+        if not v:
+            print('　沒有收到內容，這一項略過。')
+            return False
+        bad = wrong(name, v)
+        if not bad:
+            print(f'　收到了，共 {len(v)} 個字。')
             os.environ[name] = v                                  # 只留在這次執行的記憶體，不存檔
-    return bool(os.environ.get(name, '').strip())
+            return True
+        print(f'　收到 {len(v)} 個字，但{bad}。請重新複製再貼一次。')
+    return False
 
 
 def main():
@@ -73,11 +132,16 @@ def main():
     if cfg['github']['branch'] in ('main', 'master'):
         raise SystemExit('設定檔的 branch 是 main，第一階段不能用')
     has_gh, has_fu = ask('ARENA_GITHUB_TOKEN', 'GitHub Token'), ask('FUGLE_API_KEY', '富果 API Key')
+    why = []
+
+    def live():
+        cal = ab.Calendar(os.path.join(cfg['data_dir'], 'holidays.json'), cfg['extra_closed'], log=lambda *a, **k: why.append(k.get('error', '')))
+        return quotes(ab.Market(cfg, cal, lambda *a, **k: None), why)
     lines = [f'練蠱 Windows 第一階段驗收　{ab.now_tw():%Y-%m-%d %H:%M:%S}（台灣時間）']
     bad = skip = 0
     for title, fn in (('Python 相容性', python_ok), ('離線測試', offline),
                       ('GitHub 隔離寫檔 API', (lambda: github(cfg)) if has_gh else None),
-                      ('唯讀行情' + ('' if has_fu else '（沒有富果 Key，現股會未過）'), lambda: quotes(ab.Market(cfg, ab.Calendar(os.path.join(cfg['data_dir'], 'holidays.json'), cfg['extra_closed']), lambda *a, **k: None)))):
+                      ('唯讀行情' + ('' if has_fu else '（沒有富果 Key，現股會未過）'), live)):
         print(f'執行中：{title}…', flush=True)
         try:
             rows = fn() if fn else [(None, '沒有 Token，略過')]
