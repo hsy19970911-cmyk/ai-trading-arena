@@ -396,7 +396,7 @@ def orders_from(v1, v2, ai=None, sf=None):
         if not v:
             continue
         start = sec_(v[0])
-        who = ai or next((a for a, n in ab.AIS.items() if n.lower() in (ab.head(v[1], 'AI') or '').lower()), None)
+        who = ai or ab.ai_of(v[1])
         bad = ab.validate_plan(v[1], who, ver, v[0].date(), sf) if who else ['AI 名稱不是參賽者']
         if bad:
             manual.append(dict(version=ver, section='整份作業', no=0, code='-', reason='作業不合格：' + '；'.join(bad)))
@@ -447,8 +447,11 @@ def completeness(raw, day, daily=None, want=None):
     if raw['kind'] == 'stock':
         if not raw.get('closed') and (raw.get('source_ts') or 0) < t0 + 810 * 60:
             return '沒有收到這檔股票 13:30 的收盤', None
-        tail = [x for x in rows if x[0] >= t0 + 805 * 60]
-        if not ab.num(raw['last']) or (tail and tail[-1][4] != raw['last']):
+        # 收盤價要有兩個證據：報價，加上 13:30 收盤集合競價真的有成交的那根 K 線
+        tail = [x for x in rows if x[0] >= t0 + 810 * 60 and x[5] > 0]
+        if not tail:
+            return '沒有 13:30 收盤成交的 K 線，收盤價不能確認', None
+        if not ab.num(raw['last']) or tail[-1][4] != raw['last']:
             return '收盤報價和最後一根 K 線不同', None
         return None, raw['last']
     if raw['kind'] == 'stock_future':

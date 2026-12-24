@@ -11,7 +11,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import arena_bridge as ab
 
-MIN_TESTS = 164                    # 少於這個數字＝測試沒有載入完整，不能算通過
+MIN_TESTS = 183                    # 少於這個數字＝測試沒有載入完整，不能算通過
+REPORT = os.path.join(HERE, 'stage1_report.txt')
 INFO = 'info'                      # 只是說明，不列入判定
 MARK = {True: '通過', False: '未過', None: '未驗', INFO: '－－'}
 LIVE = ('09:05', '13:20')          # 盤中即時性只在這段時間驗
@@ -20,7 +21,7 @@ LIVE = ('09:05', '13:20')          # 盤中即時性只在這段時間驗
 def fingerprint():
     """程式檔的指紋，用來確認電腦上跑的是哪一版。"""
     h = hashlib.sha256()
-    for f in ('arena_bridge.py', 'arena_settle.py', 'arena_tap.py', 'apply_' + 'tap_patch.py', 'stage1.py'):
+    for f in ('arena_bridge.py', 'arena_settle.py', 'arena_tap.py', 'apply_' + 'tap_patch.py', 'stage1.py', 'stage2_prep.py'):
         with open(os.path.join(HERE, f), 'rb') as x:
             h.update(x.read().replace(b'\r\n', b'\n'))
     return h.hexdigest()[:12]
@@ -84,19 +85,40 @@ def live_rows(shots, codes):
         if None in qs:
             out.append((False, f'{id_} 沒有報價')); continue
         st, fresh = [q['status'] for q in qs], all(q['status'] == 'fresh' and q['usable'] for q in qs)
-        move = bool(qs[0]['source_time'] and qs[-1]['source_time']) and qs[-1]['source_time'] > qs[0]['source_time']
+        ts = [q['source_time'] for q in qs]
         old = max((q['age_seconds'] for q in qs if q['age_seconds'] is not None), default=None)
-        out.append((fresh and (move or None), f'{id_} 即時性：{len(qs)} 次狀態={"/".join(st)}，最慢落後 {old} 秒，行情時間{"有" if move else "沒有"}前進'))
+        if None in ts:
+            out.append((False, f'{id_} 即時性：有一次沒有行情時間')); continue
+        back = any(b < a for a, b in zip(ts, ts[1:]))             # 每一筆都要跟前一筆比，中間倒退也不行
+        ok = False if back or not fresh else True if ts[-1] > ts[0] else None
+        out.append((ok, f'{id_} 即時性：{len(qs)} 次狀態={"/".join(st)}，最慢落後 {old} 秒，行情時間{"倒退了" if back else "有前進" if ts[-1] > ts[0] else "沒有前進"}（{"、".join(x[11:19] for x in ts)}）'))
     return out
+
+
+def holiday(now, extra, query=ab.holiday_json):
+    """不管今天是不是週末，都真的連一次證交所。回傳 (報告列, 查到的資料或 None)。"""
+    compat = []
+    try:
+        j = query(ab.HOLIDAY_URL, lambda level, event, **k: compat.append(k.get('reason', event)))
+        p = ab.Calendar.parse(j)
+        ok = bool(p['closed']) and now.year in p['years']
+        rows = [(ok, f'證交所實際查詢：{"成功" if ok else "有回應，但沒有今年的資料"}，{len(p["closed"])} 個休市日'),
+                (INFO, f'TLS：嚴格驗證沒過（{compat[-1]}），改用相容模式' if compat else 'TLS：通過嚴格憑證驗證')]
+    except Exception as e:
+        j, rows = None, [(False, f'證交所實際查詢：失敗，原因={e}')]
+    d = now.date()
+    why = '週末' if d.weekday() >= 5 else '設定檔的 extra_closed' if d.isoformat() in extra else ''
+    rows.append((INFO, f'今天的判斷依據：{why}，沒有用到證交所資料' if why else '今天的判斷依據：證交所休市日清單'))
+    return rows, j
 
 
 def quotes(market, why=(), stocks=None, sleep=time.sleep, gap=35):
     """只報狀態，不印價格。微台、個股期要第二階段才有，這裡不列入通過與否。stocks=None 表示沒有富果 Key。"""
     s, out = market.build(), []
     day = s['trading_day']
-    out.append((day is not None, f'證交所休市日查詢：{ {True: "今天是交易日", False: "今天休市", None: "查不到"}[day] }' + (f'，原因={why[-1]}' if day is None and why else '')))
+    out.append((False if day is None else INFO, f'今天是不是交易日：{ {True: "是", False: "休市", None: "不能確定"}[day] }' + (f'，原因={why[-1]}' if day is None and why else '')))
     for q in s['quotes']:
-        x = f'{q["id"]} 狀態={q["status"]} 行情時間={q["source_time"]} 1分K={len(q["bars_1m"])} 5分K={len(q["bars_5m"])} 第一根={(q["first_bar"] or "-")[11:16]} 時間超前={q["clock_lead_seconds"]}秒'
+        x = f'{q["id"]} 狀態={q["status"]} 行情時間={q["source_time"]} 1分K={len(q["bars_1m"])} 5分K={len(q["bars_5m"])} 第一根={(q["first_bar"] or "-")[11:16]} 最後一根={q["bars_1m"][-1]["start"][11:16] if q["bars_1m"] else ""} 時間超前={q["clock_lead_seconds"]}秒'
         x += f' 缺資料分鐘={q["minutes"]["missing"] + q["minutes"]["outage"]}' + (f' 原因={q["error"]}' if q['error'] else '')
         if q['kind'] in ('micro_future', 'stock_future'):
             out.append((INFO, '（第二階段才測）' + x))
@@ -195,30 +217,31 @@ def main():
     if cfg['github']['branch'] in ('main', 'master'):
         raise SystemExit('設定檔的 branch 是 main，第一階段不能用')
     has_gh, has_fu = ask('ARENA_GITHUB_TOKEN', 'GitHub Token'), ask('FUGLE_API_KEY', '富果 API Key')
-    out = os.path.join(HERE, 'stage1_report.txt')
+    out = REPORT
     if os.path.exists(out):
         os.remove(out)                                            # 中途失敗時，不會誤把上一次的報告當成這次的
-    why, compat = [], []
-
-    def log(level, event, **k):
-        (compat if event == 'tls_compat' else why).append(k.get('reason') or k.get('error') or event)
+    why = []
 
     def live():
-        with tempfile.TemporaryDirectory() as tmp:                # 不用今天的快取，一定要真的查一次
-            cal = ab.Calendar(os.path.join(tmp, 'holidays.json'), cfg['extra_closed'], log=log)
-            rows = quotes(ab.Market(cfg, cal, lambda *a, **k: None), why, cfg['stocks'] if has_fu else None)
-        if compat:
-            rows.insert(1, (INFO, f'證交所這次用了憑證相容模式，嚴格驗證的錯誤是：{compat[-1]}'))
-        elif rows[0][0]:
-            rows.insert(1, (INFO, '證交所這次通過嚴格憑證驗證，沒有用相容模式'))
-        return rows
+        rows, j = holiday(ab.now_tw(), cfg['extra_closed'])
+
+        def once(url):                                            # 判斷交易日用剛才查到的同一份，不再重查
+            if j is None:
+                raise ab.ArenaError('證交所查詢失敗')
+            return j
+        with tempfile.TemporaryDirectory() as tmp:
+            cal = ab.Calendar(os.path.join(tmp, 'holidays.json'), cfg['extra_closed'], fetch=once, log=lambda *a, **k: why.append(k.get('error', '')))
+            return rows + quotes(ab.Market(cfg, cal, lambda *a, **k: None), why, cfg['stocks'] if has_fu else None)
     lines = [f'練蠱 Windows 第一階段驗收　{ab.now_tw():%Y-%m-%d %H:%M:%S}（台灣時間）　程式指紋 {fingerprint()}']
     every = []
     for title, fn in (('Python 相容性', python_ok), ('離線測試', offline),
                       ('GitHub 隔離寫檔 API', (lambda: github(cfg)) if has_gh else None), ('唯讀行情', live)):
         print(f'執行中：{title}…' + ('（交易日盤中要等一分多鐘）' if fn is live else ''), flush=True)
         try:
-            rows = fn() if fn else [(None, '沒有 Token，略過')]
+            if title.startswith('GitHub') and any(ok is False for ok, _ in every):
+                rows = [(None, 'Python 相容性或離線測試沒過，所以不寫入 GitHub')]
+            else:
+                rows = fn() if fn else [(None, '沒有 Token，略過')]
         except Exception as e:
             rows = [(False, f'{type(e).__name__}: {e}')]
         lines += ['', f'【{title}】'] + [f'{MARK[ok]}　{ab.redact(x)}' for ok, x in rows]

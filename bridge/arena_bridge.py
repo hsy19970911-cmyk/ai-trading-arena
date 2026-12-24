@@ -99,7 +99,15 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None                  # 不跟著轉址，避免把金鑰帶到別的網站
 
 
-_opener = urllib.request.build_opener(_NoRedirect())
+def strict_context():
+    """嚴格憑證驗證：旗標明確打開，不靠各版 Python 的預設值。"""
+    c = ssl.create_default_context()
+    c.check_hostname, c.verify_mode = True, ssl.CERT_REQUIRED
+    c.verify_flags |= ssl.VERIFY_X509_STRICT
+    return c
+
+
+_opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=strict_context()), _NoRedirect())
 _local = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
 
@@ -151,8 +159,8 @@ NO_SKI = 'Missing Subject Key Identifier'
 
 
 def compat_context():
-    """只關掉 Python 3.13 起預設的嚴格格式檢查；信任鏈、有效期限、網域是否相符都照常驗證。"""
-    c = ssl.create_default_context()
+    """只關掉嚴格格式檢查；信任鏈、有效期限、網域是否相符都照常驗證。"""
+    c = strict_context()
     c.verify_flags &= ~ssl.VERIFY_X509_STRICT
     return c
 
@@ -772,9 +780,34 @@ def version_of(text):
     """作業標頭的版本：1、2，或 None（沒寫、看不懂、兩個都寫）。submission_check.py 有一份相同規則，測試會比對兩邊。"""
     v = head(text or '', '版本') or ''
     m = re.match(r'(?:第|[vV])?\s*([一二12１２])\s*(?:版|$|(?=[\s(（]))(.*)$', v)
-    if not m or re.search(r'[/／、或]\s*(?:第|[vV])?\s*[一二12１２]\s*(?:版|$)', m[2]):
+    if not m:
         return None
-    return 1 if m[1] in '一1１' else 2
+    num = lambda c: '一二三四五'.find(c) + 1 or int(c)
+    main, rest = num(m[1]), m[2]
+    for x in re.finditer(r'第\s*([一二三四五\d])\s*版|(?<![A-Za-z])[vV]\s*(\d)(?!\d)|(?<![\d第])([一二三四五\d])\s*版|(?<!\d)[/／、,，&＆+＋~～及和與跟或至到-]\s*([一二12１２])(?=\s*(?:$|[)）/／、，]))', rest):
+        if num(next(g for g in x.groups() if g)) == main:
+            continue
+        # 提到另一版：只有第二版說明自己是在修正第一版，才不算模糊
+        before = re.search(r'(修正|修改|更新|取代|調整|沿用|延續|參考|依據|根據|原)了?\s*$', rest[:x.start()])
+        after = re.match(r'\s*的?\s*(作廢|取消|失效|修正|修改|更新|調整)', rest[x.end():])
+        if main != 2 or not (before or after) or not re.search('第|版', x[0]):
+            return None
+    return main
+
+
+def ai_of(text):
+    """作業標頭的選手：名稱要完全相同（不分大小寫），後面只能加括號說明。認不出來回 None。"""
+    m = re.fullmatch(r'([A-Za-z]+)\s*(?:[(（]([^()（）]*)[)）])?', head(text or '', 'AI') or '')
+    ai = m and next((a for a, n in AIS.items() if n.lower() == m[1].lower()), None)
+    if not ai or any(n.lower() in (m[2] or '').lower() for a, n in AIS.items() if a != ai):
+        return None                                               # 括號裡又寫了別家的名字：不猜
+    return ai
+
+
+def no_trade(inline):
+    """段落寫的是不是「沒有要交易」：只接受「無」，或「無（說明）」；說明不能是還沒決定。"""
+    m = re.fullmatch(r'無\s*[。.]?\s*(?:[(（](.*)[)）])?\s*[。.]?', re.sub(r'\s+#.*$', '', inline).strip())
+    return bool(m) and not re.search(r'無法|不確定|不知道|待確認|待定|未定|看不懂|查不到|視情況|看情況', m[1] or '')
 
 
 def parse_plan(text):
@@ -843,8 +876,8 @@ def validate_plan(text, ai, version, day, sf=None):
     d = re.findall(r'(\d{4})\D(\d{1,2})\D(\d{1,2})', head(text, '日期') or '')
     if not any(tuple(map(int, x)) == (day.year, day.month, day.day) for x in d):
         e.append('日期不是今天')
-    if AIS[ai].lower() not in (head(text, 'AI') or '').lower():
-        e.append('AI 名稱不符')
+    if ai_of(text) != ai:
+        e.append(f'AI 名稱不符，要寫「{AIS[ai]}」')
     if version == 2 and not re.match(r'\s*修改紀錄\s*[:：]', text):
         e.append('第二版最上面要寫修改紀錄')
     for n in ('大盤看法', '信心', '昨收資料', '參考昨天'):
@@ -862,8 +895,10 @@ def validate_plan(text, ai, version, day, sf=None):
         m = re.search(rf'^{s}[ \t]*[:：][ \t]*(.*)$', text, re.M)
         if not m:
             e.append(f'缺少「{s}」')
-        elif not p[s] and not m[1].startswith('無'):
-            e.append(f'{s}看不懂；沒有要交易請寫「無」')
+        elif not p[s] and not no_trade(m[1]):
+            e.append(f'{s}看不懂；沒有要交易請只寫「無」')
+        elif p[s] and m[1].startswith('無'):
+            e.append(f'{s}寫了「無」又列了單')
     need = {'台指期規則': ('條件', '動作', '停損', '出場', '失效條件', '理由')}
     for s in SECTIONS:
         for i, it in enumerate(p[s], 1):
@@ -1114,6 +1149,21 @@ NO_DATA = ('行情授權還沒確認，所以這裡不提供行情。請自己�
            '微台不可以用大台或小台的價格代替。')
 
 
+def safe_own(text):
+    """行情沒授權時，第一版只送這些欄位：代號、方向、規格，以及整欄只有一個數字的停損、T1、T2。
+    進場條件、理由、昨收資料、看法等自由文字可能夾帶行情，一律不送。"""
+    L = []
+    for s, items in parse_plan(text).items():
+        L.append(f'{s}: ' + ('' if items else '無'))
+        for it in items:
+            code = re.match(r'[0-9]{4,6}(?!\d)', it.get('代號', ''))
+            row = {'代號': code[0] if code else '', '方向': {1: '多', -1: '空'}.get(side_of(it.get('方向') or it.get('動作')), ''),
+                   '規格': it.get('規格') if it.get('規格') in ('一般', '小型') else ''}
+            row.update({k: it[k] for k in ('停損', 'T1', 'T2') if re.fullmatch(r'\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d{1,6}(?:\.\d{1,2})?', it.get(k, ''))})
+            L.append('  - ' + '，'.join(f'{k}: {v}' for k, v in row.items() if v))
+    return '\n'.join(L)
+
+
 def make_prompt(ai, version, day, rules, snap, own='', extra=(), review=''):
     """snap 是 None：不放任何行情（包括價格、K 線、海外指數）。"""
     s = [rules, f'\n---\n你是 {AIS[ai]}，今天是 {day.isoformat()}。請寫第{"一" if version == 1 else "二"}版，只輸出作業本文，不要加說明。',
@@ -1122,6 +1172,7 @@ def make_prompt(ai, version, day, rules, snap, own='', extra=(), review=''):
          f'共用行情快照（四家相同）：\n{json.dumps(snap, ensure_ascii=False)}']
     if snap is None:
         s[2:], extra = [NO_DATA], ()
+        own = own and safe_own(own) + '\n（行情授權沒開，所以只列出這些欄位；進場條件等文字沒有附上。）'
     if extra:
         s.append('你自己第一版選股的行情（只有你看得到）：\n' + json.dumps(list(extra), ensure_ascii=False))
     if own:

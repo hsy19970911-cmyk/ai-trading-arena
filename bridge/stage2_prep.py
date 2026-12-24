@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
 """Windows 第二階段的準備：備份、掛勾相容性、還原演練。
 
-雙擊 stage2_prep.cmd，選 watch_tx.py。只讀取原檔，所有修改都在副本上做；不重開看盤程式，也不連線。
-備份只留在這台電腦的 arena_backup 資料夾。結果存成 stage2_prep_report.txt，沒有原始碼和金鑰。
-真正修改看盤程式不在這裡做，要主辦人另外同意。
+雙擊 stage2_prep.cmd，選 watch_tx.py。預設是純靜態檢查：只分析文字，不執行看盤程式的任何一行。
+只讀取原檔，修改都在副本上做；不重開看盤程式，也不連線。備份只留在這台電腦的 arena_backup 資料夾。
+結果存成 stage2_prep_report.txt，沒有原始碼和金鑰。真正修改看盤程式不在這裡做，要主辦人另外同意。
+
+動態模擬會執行 page1_sync 這個函式。限制過可用功能，但不是安全沙箱，所以要先人工看過那一版原始碼：
+    python stage2_prep.py watch_tx.py --simulate <看過的那一版的指紋前 12 碼>
 """
 import ast, builtins, contextlib, hashlib, io, os, re, shutil, sys, tempfile, textwrap, time, types
 from datetime import datetime
@@ -14,6 +17,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import apply_tap_patch as ap, arena_bridge as ab, arena_tap as tap, stage1
 
+# 人工審核過的 12/22 版（檔案指紋 09c1067f36a2）裡，掛勾所在的兩個函式
+REVIEWED = {'page1_sync': '98d3d944c589', 'OnNotifyQuoteLONG': '45557fc98027'}
+INFO = stage1.INFO
 SAFE = ('abs all any bool dict enumerate filter float frozenset getattr hasattr int isinstance len list map max min print range repr reversed round '
         'set sorted str sum tuple zip Exception ValueError KeyError TypeError IndexError AttributeError').split()
 
@@ -26,6 +32,16 @@ def sha(path):
 def functions(text):
     text = text.replace('\r\n', '\n'); lines = text.split('\n')
     return {n.name: textwrap.dedent('\n'.join(lines[n.lineno - 1:n.end_lineno])) for n in ast.walk(ast.parse(text)) if isinstance(n, ast.FunctionDef)}
+
+
+def shape(src):
+    """函式內容的指紋；空白和註解不影響。"""
+    return hashlib.sha256(ast.dump(ast.parse(src)).encode()).hexdigest()[:12]
+
+
+def unreviewed(text):
+    fs = functions(text)
+    return [n for n, h in REVIEWED.items() if n not in fs or shape(fs[n]) != h]
 
 
 def hook_places(text):
@@ -43,7 +59,7 @@ def hook_places(text):
 
 
 def simulate(orig, new):
-    """拿真正的 page1_sync 原始碼配假群益元件執行：不連線、不能開檔、不能載入模組。
+    """拿真正的 page1_sync 原始碼配假群益元件執行。限制了可用功能，但不是安全沙箱：只能用在人工看過的版本。
     回傳 (掛勾後正常嗎, 說明) 的清單。"""
     clk = [datetime(2026, 12, 28, 10, 0, tzinfo=ab.TW).timestamp()]
     old, src = functions(orig)['page1_sync'], functions(new)['page1_sync']
@@ -100,7 +116,7 @@ def cli(*args):
         ap.main(list(args))
 
 
-def rehearse(path, backup_root):
+def rehearse(path, backup_root, simulate_sha=''):
     before, stat = sha(path), os.stat(path)
     if os.path.basename(path).lower() != 'watch_tx.py':
         return [(False, '選到的檔案不是 watch_tx.py')]
@@ -120,8 +136,15 @@ def rehearse(path, backup_root):
         out.append((True, f'4 個掛勾位置都剛好找到 1 次，加了 {len(new.splitlines()) - len(text.splitlines())} 行，語法正確'))
         miss = hook_places(new)
         out.append((not miss, '掛勾用到的變數都存在' if not miss else '；'.join(miss)))
+        diff = unreviewed(text)
+        out.append((None if diff else True, f'和審核過的 12/22 版不同，要先人工檢查：{"、".join(diff)}' if diff else '掛勾所在的兩個函式和審核過的 12/22 版相同'))
         try:
-            out += simulate(text, new)
+            if not simulate_sha:
+                out.append((INFO, '純靜態檢查，沒有執行看盤程式的任何程式碼'))
+            elif len(simulate_sha) < 12 or not before.startswith(simulate_sha.lower()):
+                out.append((False, '指定的指紋和這個檔案不同，沒有執行動態模擬'))
+            else:
+                out += simulate(text, new)
         except NameError as e:
             out.append((None, f'訂閱模擬：這一版多了模擬環境沒有的名稱 {e.name}，要補上才能驗證'))
         except Exception as e:
@@ -162,16 +185,19 @@ def main(argv):
     out = os.path.join(HERE, 'stage2_prep_report.txt')
     if os.path.exists(out):
         os.remove(out)
+    argv, sim = list(argv), ''
+    if '--simulate' in argv:
+        i = argv.index('--simulate'); sim = (argv[i + 1:i + 2] or ['沒有給指紋'])[0]; del argv[i:i + 2]
     path = (argv[0] if argv else choose()).strip().strip('"')
     if not path or not os.path.isfile(path):
         print('沒有選到檔案，什麼都沒做。'); return 1
-    print('執行中：備份、相容性、還原演練（都在副本上）…', flush=True)
+    print(f'執行中：備份、{"靜態檢查＋動態模擬" if sim else "純靜態檢查"}、還原演練（都在副本上）…', flush=True)
     try:
-        rows = stage1.python_ok() + rehearse(path, os.path.join(HERE, 'arena_backup'))
+        rows = stage1.python_ok() + rehearse(path, os.path.join(HERE, 'arena_backup'), sim)
     except Exception as e:
         rows = [(False, f'{type(e).__name__}: {e}')]
     code, text = stage1.verdict(rows)
-    head = f'練蠱 Windows 第二階段準備　{ab.now_tw():%Y-%m-%d %H:%M:%S}（台灣時間）　程式指紋 {stage1.fingerprint()}'
+    head = f'練蠱 Windows 第二階段準備（{"含動態模擬" if sim else "純靜態"}）　{ab.now_tw():%Y-%m-%d %H:%M:%S}（台灣時間）　程式指紋 {stage1.fingerprint()}'
     text = '\n'.join([head, ''] + [f'{stage1.MARK[ok]}　{x}' for ok, x in rows] + ['', '結果：' + text, '這只是在副本上演練，看盤程式還沒有修改。'])
     text = re.sub(re.escape(os.path.expanduser('~')), '~', text)
     with open(out, 'w', encoding='utf-8-sig') as f:

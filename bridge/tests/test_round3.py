@@ -198,7 +198,7 @@ class A7(ForH):
 
     def test_stock_close_is_its_own(self):
         full = raw(src=ts('13:24'), cover=list(range(int(ts('09:00')), int(ts('13:30')), 60)), feed_ts=ts('13:35'))
-        self.assertIn('13:30', st.completeness(full, DAY)[0]); self.assertIsNone(st.completeness(full | {'closed': True}, DAY)[0])
+        self.assertIn('13:30', st.completeness(full, DAY)[0]); self.assertIn('K 線', st.completeness(full | {'closed': True}, DAY)[0])      # 第五輪審核：沒有收盤成交的 K 線就不能確認
 
     def test_night_session_does_not_replace_day_data(self):
         plan = ab.test_plan('gpt', 1, DAY).replace('個股期: 無', '個股期:\n  - 代號: 2303\n    規格: 一般\n    方向: 多\n    進場條件: 09:15 後 5 分 K 收在 99.5 以上\n    停損: 98\n    T1: 105\n    T2: 110\n    失效條件: 10:30 前沒觸發就取消\n    理由: [x]')

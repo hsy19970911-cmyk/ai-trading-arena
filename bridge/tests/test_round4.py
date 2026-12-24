@@ -284,11 +284,11 @@ class Stage1Verdict(T.Base):
 class Stage2Prep(T.Base):
     SRC = ("import time\np1 = skQ = _rc = None\n" + T.SKELETON).replace('\n', '\r\n')
 
-    def go(self, src=None, name='watch_tx.py', extra=None):
+    def go(self, src=None, name='watch_tx.py', extra=None, sim=False):
         d = os.path.join(self.tmp, 'app'); os.makedirs(d, exist_ok=True); p = os.path.join(d, name)
         with open(p, 'w', encoding='utf-8', newline='') as f: f.write(self.SRC if src is None else src)
-        extra and open(os.path.join(d, extra), 'w').close(); before = (sorted(os.listdir(d)), stage2_prep.sha(p), os.stat(p).st_mtime_ns)
-        rows = stage2_prep.rehearse(p, os.path.join(self.tmp, 'bak')); self.assertEqual((sorted(os.listdir(d)), stage2_prep.sha(p), os.stat(p).st_mtime_ns), before); return rows
+        extra and open(os.path.join(d, extra), 'w').close(); sim = sim and stage2_prep.sha(p)[:12]; before = (sorted(os.listdir(d)), stage2_prep.sha(p), os.stat(p).st_mtime_ns)
+        rows = stage2_prep.rehearse(p, os.path.join(self.tmp, 'bak'), sim or ''); self.assertEqual((sorted(os.listdir(d)), stage2_prep.sha(p), os.stat(p).st_mtime_ns), before); return rows
 
     def test_original_untouched_and_backup_exact(self):
         r = self.go(); self.assertFalse([x for ok, x in r if ok is False], r)
@@ -300,13 +300,13 @@ class Stage2Prep(T.Base):
         self.assertIn('不是 watch_tx.py', self.go(name='other.py')[0][1]); self.assertIn('要先確認來源', str(self.go(extra='arena_tap.py')))
 
     def test_broken_hook_detected(self):
-        with mock.patch.object(tap, 'merge', lambda want, p1: ['TM01'] + want): self.assertTrue([x for ok, x in self.go(self.sync()) if ok is False])
+        with mock.patch.object(tap, 'merge', lambda want, p1: ['TM01'] + want): self.assertTrue([x for ok, x in self.go(self.sync(), sim=True) if ok is False])
 
     def sync(self): return self.SRC.replace('list(BASE)', 'list(CODES) + list(lg)').replace('def page1_sync():\r\n', "def page1_sync():\r\n    if time.time() - p1['t'] < 10: return\r\n    p1['t'] = time.time()\r\n")
 
     def test_simulation_runs_and_cannot_touch_files(self):
-        r = self.go(self.sync()); self.assertTrue(all(ok is True for ok, _ in r), r)
-        r = self.go(self.sync().replace("    key = ','.join(want)", "    open('x')\r\n    key = ','.join(want)")); self.assertIn('open', str([x for ok, x in r if ok is None]))
+        r = self.go(self.sync(), sim=True); self.assertEqual([x[:2] for ok, x in r if ok is not True], ['和審'], r)
+        r = self.go(self.sync().replace("    key = ','.join(want)", "    open('x')\r\n    key = ','.join(want)"), sim=True); self.assertIn('open', str([x for ok, x in r if ok is None]))
 
 
 class Stage1(T.Base):
