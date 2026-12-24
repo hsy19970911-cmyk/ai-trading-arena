@@ -41,10 +41,11 @@ def patch(text):
     out = out.replace(b, b + f'{ind}if arena_tap: arena_tap.on_quote(s, d)   {TAG}' + _eol(b))
     c = _line_with(out, 'if set(want) == set(p1[')
     ind = c[:len(c) - len(c.lstrip())]
-    out = out.replace(c, f'{ind}want = list(dict.fromkeys(want + (arena_tap.wanted() if arena_tap else [])))[:95]   {TAG}' + _eol(c) + c)
+    out = out.replace(c, f'{ind}_base = want; want = arena_tap.merge(want, p1) if arena_tap else want   {TAG}' + _eol(c) + c)
     e = _line_with(out, "p1.update(bad=key, tries=p1['tries'] + 1")
     ind = e[:len(e) - len(e.lstrip())]
-    out = out.replace(e, f'{ind}if arena_tap: arena_tap.rejected()   {TAG}' + _eol(e) + e)
+    hook = "if arena_tap and arena_tap.recover(lambda l: _rc(skQ.SKQuoteLib_RequestStocks(1, ','.join(l))), p1, want, _base): return"
+    out = out.replace(e, f'{ind}{hook}   {TAG}' + _eol(e) + e)
     compile(out, 'watch_tx.py', 'exec')
     return out
 

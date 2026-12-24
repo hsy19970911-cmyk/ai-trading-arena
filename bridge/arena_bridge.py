@@ -6,6 +6,10 @@
     python arena_bridge.py submit-test        隔離測試：第一版、第二版提交與回讀
     python arena_bridge.py run                常駐：唯讀介面＋排程
     python arena_bridge.py settle [日期]      盤後結算草稿（只存本機）
+    python arena_bridge.py disable | enable   停用／恢復橋接（含看盤程式裡的報價旁路）
+    python arena_bridge.py trial-code 代碼    請旁路在非交易時段試訂一個代碼
+    python arena_bridge.py verify-code 代碼   用期交所官方日報比對試訂結果，寫進白名單（未核准）
+    python arena_bridge.py approve-code 代碼  主辦人核准白名單裡已比對成功的代碼
 
 設定檔 config.json（參考 config.example.json）；金鑰只從環境變數讀：
 FUGLE_API_KEY、GEMINI_API_KEY、ARENA_GITHUB_TOKEN（付費的三家另有 OPENAI／META／ANTHROPIC_API_KEY）
@@ -21,9 +25,11 @@ AIS = {'claude': 'Claude', 'gpt': 'GPT', 'gemini': 'Gemini', 'muse': 'Muse'}
 KEY_ENV = {'gemini': 'GEMINI_API_KEY', 'gpt': 'OPENAI_API_KEY', 'muse': 'META_API_KEY', 'claude': 'ANTHROPIC_API_KEY'}
 SECRET_ENV = list(KEY_ENV.values()) + ['FUGLE_API_KEY', 'ARENA_GITHUB_TOKEN']
 STALE = {'index_future': 120, 'micro_future': 120, 'stock_future': 300, 'stock': 180}
+FEED_LIMIT = 60                      # 整個來源超過幾秒沒有任何新資料＝中斷
+CUTOFF_MARGIN = 15                   # 截止前幾秒就不再送出，避免送達時已經超過
 FEED_DEAD = 15                       # 旁路檔超過幾秒沒更新＝看盤程式或旁路停了
 V1_OPEN, V1_END, V2_OPEN, V2_END = '08:00', '08:30', '09:21', '09:30'   # 09:21：等 09:15–09:20 那根 5 分 K 走完
-SETTLE_AT = '13:50'
+SETTLE_AT, SETTLE_GIVE_UP = '13:50', '14:45'
 BANNED = {'2330', '2454', '2317', '2308', '3711'}      # 題目.md 第五節（2026-12-19 名單）
 
 
@@ -178,13 +184,39 @@ def in_session(kind, now, trading):
     return False
 
 
-# ---------------- K 棒 ----------------
-def bars5(m1, now_ts):
-    """1 分 K（開始時間）→ 5 分 K。只給已經走完的 5 分鐘。"""
+# ---------------- K 棒與資料完整性 ----------------
+def session_of(kind, ts):
+    """ts 所在盤的 (開始, 結束)；收盤那一刻也算同一盤。不在交易時段回 None。"""
+    d = datetime.fromtimestamp(ts, TW)
+    day0 = d.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    spans = [(540, 810)] if kind == 'stock' else [(525, 825)]
+    if kind in ('index_future', 'micro_future'):
+        spans += [(900, 1740), (-540, 300)]
+    for a, b in spans:
+        if day0 + a * 60 <= ts <= day0 + b * 60:
+            return day0 + a * 60, day0 + b * 60
+    return None
+
+
+def minute_states(m1, cover, start, end):
+    """每一分鐘是哪一種：trade 有成交、no_trade 有收到資料但沒成交、outage 行情中斷、missing 缺資料。
+    cover 是「確定完整收到資料」的分鐘；來源給不出來（None）時，沒有 K 棒一律算 missing，不當成沒成交。"""
+    have, cov = {int(b[0]) for b in m1}, None if cover is None else {int(x) for x in cover}
+    out = {}
+    for t in range(int(start), int(end), 60):
+        if cov is None:
+            out[t] = 'trade' if t in have else 'missing'
+        else:
+            out[t] = 'outage' if t not in cov else 'trade' if t in have else 'no_trade'
+    return out
+
+
+def bars5(m1, now_ts, states):
+    """1 分 K → 5 分 K。五分鐘都走完、而且每一分鐘都確定有完整資料，才會產生。"""
     out = {}
     for t, o, h, l, c, v in sorted(m1):
         k = int(t) // 300 * 300
-        if k + 300 > now_ts:
+        if k + 300 > now_ts or any(states.get(k + i * 60) not in ('trade', 'no_trade') for i in range(5)):
             continue
         b = out.get(k)
         if b is None:
@@ -205,7 +237,7 @@ def num(x):
 
 def blank(id_, kind, reason, source=None):
     return dict(id=id_, kind=kind, name='', source=source, last=None, ref=None, open=None, high=None, low=None,
-                bid=None, ask=None, volume=None, source_ts=None, received_ts=None, m1=[], error=reason)
+                bid=None, ask=None, volume=None, source_ts=None, received_ts=None, feed_ts=None, m1=[], cover=None, error=reason)
 
 
 # ---------------- 行情來源 ----------------
@@ -217,9 +249,9 @@ class WatchTx:
             raise ArenaError('watch_url 只能是本機位址')
         self.base, self.fetch = base.rstrip('/'), fetch
 
-    def tx(self, full=False):
+    def tx(self):
         d = self.fetch(self.base + '/data', local=True, timeout=5)
-        k = self.fetch(self.base + '/ta/data?k=TX00' + ('' if full else '&tail=1'), local=True, timeout=15)
+        k = self.fetch(self.base + '/ta/data?k=TX00&tail=1', local=True, timeout=15)
         got = time.time()
         q = (d.get('q') or {}).get('TX00') or {}
         name = q.get('name') or ''
@@ -237,8 +269,10 @@ class WatchTx:
                 if abs(t - ts) <= 120:
                     ts = t
         r = blank('TX', 'index_future', None, 'capital')
-        r.update(name=name or '台指近', source_ts=ts, received_ts=got, m1=m1, volume=q.get('vol'),
+        r.update(name=name or '台指近', source_ts=ts, feed_ts=ts, received_ts=got, m1=m1, volume=q.get('vol'),
                  **{f: num(q.get(f)) for f in ('last', 'ref', 'open', 'high', 'low', 'bid', 'ask')})
+        if len(m1) >= 60:
+            r['since'] = m1[0][0]                           # 只拿最近 60 根，更早的不列入完整性檢查
         if not r['last']:
             r['error'] = '看盤程式沒有大台價格'
         return r
@@ -249,51 +283,168 @@ class WatchTx:
                      source_time=iso(v['t']) if num(v.get('t')) else None) for s, v in f.items()]
 
 
-class CapitalTap:
-    """微台、個股期：讀 arena_tap.py 寫的檔案（群益第 1 頁報價）。"""
-    def __init__(self, folder):
-        self.folder = folder
+def third_wed(y, m):
+    d = date(y, m, 1)
+    return d + timedelta(days=(2 - d.weekday()) % 7 + 14)
 
-    def load(self, full=False):
+
+def near_month(today):
+    y, m = today.year, today.month
+    if today > third_wed(y, m):
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return f'{y}{m:02}'
+
+
+class Whitelist:
+    """群益代碼白名單。每一筆都要有期交所日報的比對證據、完整名稱、契約月份，並經主辦人核准。"""
+    def __init__(self, feed_dir):
+        self.path = os.path.join(feed_dir, 'whitelist.json')
+
+    def all(self):
+        return (load_json(self.path, {}) or {}).get('contracts') or []
+
+    def save(self, entries):
+        save_json(self.path, {'contracts': entries})
+
+    @staticmethod
+    def problem(e):
+        code, prod, mon = str(e.get('code', '')), str(e.get('product', '')), str(e.get('month', ''))
+        if e.get('approved') is not True:
+            return '主辦人還沒核准'
+        if not e.get('evidence') or not e.get('name') or not code.isalnum():
+            return '缺少比對證據、名稱或代碼'
+        if e.get('kind') == 'micro_future':
+            if prod != 'TMF' or code.startswith(('TX', 'MTX', 'MX')):
+                return '不是微型臺指（TMF）'
+        elif e.get('kind') != 'stock_future' or not re.fullmatch(r'[A-Z]{2}F', prod) or prod in ('TMF', 'TXF', 'MXF') \
+                or not re.fullmatch(r'\d{4}', str(e.get('stock', ''))):
+            return '商品類別不對'
+        try:
+            gap = (date.fromisoformat(e['last_trading_day']) - third_wed(int(mon[:4]), int(mon[4:]))).days
+        except (KeyError, ValueError, TypeError):
+            return '契約月份或最後交易日不對'
+        return None if re.fullmatch(r'\d{6}', mon) and 0 <= gap <= 14 else '最後交易日和契約月份對不上'
+
+    def pick(self, kind, today, stock=None):
+        """近月合約；沒有就回 (None, 原因)，不會拿別的月份或商品代替。"""
+        es = [e for e in self.all() if e.get('kind') == kind and (kind == 'micro_future' or e.get('stock') == stock)]
+        if not es:
+            return None, '白名單沒有這個商品'
+        why = [self.problem(e) for e in es]
+        ok = sorted((e for e, w in zip(es, why) if not w and e['last_trading_day'] >= today.isoformat()), key=lambda e: e['month'])
+        if ok and ok[0]['month'] <= near_month(today):
+            return ok[0], None
+        return None, next((w for w in why if w), None) or f'白名單沒有近月 {near_month(today)} 的合約'
+
+
+def match_daily(quote, records, on_or_before):
+    """試訂到的開高低收 對 期交所每日行情。只有剛好一個（商品, 月份）完全相同才算數。"""
+    def f(x):
+        try:
+            return float(str(x).replace(',', ''))
+        except ValueError:
+            return None
+    rows = {}
+    for r in records:
+        d, mon = re.sub(r'\D', '', str(r.get('Date', ''))), str(r.get('ContractMonth(Week)', '')).strip()
+        if len(d) == 8 and re.fullmatch(r'\d{6}', mon):
+            rows.setdefault(d, {}).setdefault((str(r.get('Contract', '')).strip(), mon), {})[str(r.get('TradingSession', '')).strip()] = \
+                [f(r.get(k)) for k in ('Open', 'High', 'Low', 'Last')]
+    days = [d for d in rows if d <= on_or_before.strftime('%Y%m%d')]
+    if not days:
+        raise ArenaError('期交所日報沒有可以比對的日期')
+    want, hits = [quote.get(k) for k in ('open', 'high', 'low', 'last')], set()
+    if None in want:
+        raise ArenaError('試訂的報價不完整，不能比對')
+    for key, s in rows[max(days)].items():
+        a, n = s.get('一般'), s.get('盤後')
+        if a and None not in a:
+            hits.add(key) if a == want else None
+            if n and None not in n and [n[0], max(a[1], n[1]), min(a[2], n[2]), a[3]] == want:
+                hits.add(key)
+    if len(hits) != 1:
+        raise ArenaError(f'比對到 {len(hits)} 個商品（要剛好 1 個），不能確認代碼')
+    return hits.pop() + (max(days),)
+
+
+def verify_code(cfg, code, fetch=http_json):
+    t = (load_json(os.path.join(cfg['feed_dir'], 'trials.json'), {}) or {}).get(code) or {}
+    if t.get('result') != 'captured':
+        raise ArenaError(f'{code} 沒有試訂成功的紀錄（{t.get("result", "還沒試")}）')
+    day = datetime.fromtimestamp(t['at'], TW)
+    if day.weekday() < 5 and not '13:50' <= day.strftime('%H:%M') < '14:50':
+        raise ArenaError('平日要用 13:50～14:50 試訂的結果比對')
+    prod, mon, d = match_daily(t['quote'], fetch('https://openapi.taifex.com.tw/v1/DailyMarketReportFut', timeout=60), day.date())
+    e = dict(code=code, name=t['quote']['name'], product=prod, month=mon, approved=False,
+             last_trading_day=third_wed(int(mon[:4]), int(mon[4:])).isoformat(),
+             evidence=dict(source='期交所每日行情', date=d, quote=t['quote'], verified_at=now_tw().isoformat(timespec='seconds')))
+    if prod == 'TMF':
+        e['kind'] = 'micro_future'
+    else:
+        st = [c for c, v in (load_json(cfg['sf_list'], {}).get('codes') or {}).items() if (v.get('fc') or '') + 'F' == prod]
+        if len(st) != 1:
+            raise ArenaError(f'{code} 是 {prod}，不是微台也不是一般個股期，不收')
+        e.update(kind='stock_future', stock=st[0])
+    w = Whitelist(cfg['feed_dir'])
+    w.save([x for x in w.all() if x.get('code') != code] + [e])
+    return e
+
+
+def approve_code(cfg, code):
+    w = Whitelist(cfg['feed_dir']); es = w.all()
+    hit = [e for e in es if e.get('code') == code]
+    if len(hit) != 1:
+        raise ArenaError('白名單沒有這個代碼，請先 verify-code')
+    hit[0].update(approved=True, approved_at=now_tw().isoformat(timespec='seconds'))
+    bad = Whitelist.problem(hit[0])
+    if bad:
+        raise ArenaError('不能核准：' + bad)
+    w.save(es)
+    return hit[0]
+
+
+class CapitalTap:
+    """微台、個股期：讀 arena_tap.py 寫的檔案。只認白名單，名稱也要逐字相同。"""
+    def __init__(self, folder):
+        self.folder, self.white = folder, Whitelist(folder)
+
+    def load(self):
+        if os.path.exists(os.path.join(self.folder, 'DISABLED')):
+            raise ArenaError('橋接已停用')
         for _ in range(5):                                        # Windows 上剛好碰到對方在換檔會讀取失敗，重讀即可
-            j = load_json(os.path.join(self.folder, 'full.json' if full else 'quotes.json'), None)
+            j = load_json(os.path.join(self.folder, 'quotes.json'), None)
             if j:
                 break
             time.sleep(0.05)
         if not j:
             raise ArenaError('沒有群益旁路檔（arena_tap 還沒安裝或沒開看盤程式）')
         age = time.time() - (j.get('written_at') or 0)
-        if not full and age > FEED_DEAD:
+        if age > FEED_DEAD:
             raise ArenaError(f'群益旁路檔已 {int(age)} 秒沒更新')
         return j
 
-    def _one(self, j, code, id_, kind):
-        q = (j.get('quotes') or {}).get(code)
+    def future(self, j, kind, today, stock=None):
+        id_ = 'TMF' if kind == 'micro_future' else f'{stock}F'
+        e, why = self.white.pick(kind, today, stock)
+        no = lambda s: blank(id_, kind, s, 'capital_tap') | {'underlying': stock}
+        if not e:
+            return no(why)
+        qs = j.get('quotes') or {}
+        q = qs.get(e['code'])
         if not q:
-            return blank(id_, kind, f'群益沒有 {code} 的報價', 'capital_tap')
-        r = blank(id_, kind, None, 'capital_tap')
-        r.update(name=q.get('name') or '', source_ts=q.get('trade_at'), received_ts=q.get('received_at'),
-                 m1=q.get('bars') or [], volume=q.get('volume'),
+            return no(f'群益沒有 {e["code"]} 的報價')
+        if q.get('name') != e['name']:
+            return no(f'{e["code"]} 的名稱和白名單不同，拒絕使用')
+        tx, same = qs.get('TX00') or {}, ('last', 'open', 'high', 'low', 'volume')
+        if q.get('volume') and all(q.get(f) == tx.get(f) for f in same):
+            return no('和大台資料完全相同，疑似代碼對應錯誤，拒絕使用')
+        r = no(None)
+        r.update(name=q['name'], contract_month=e['month'], source_ts=q.get('trade_at'), received_ts=q.get('received_at'),
+                 feed_ts=j.get('feed_at'), m1=q.get('bars') or [], cover=q.get('cover') or [], volume=q.get('volume'),
                  **{f: num(q.get(f)) for f in ('last', 'ref', 'open', 'high', 'low', 'bid', 'ask')})
+        if not r['last']:
+            r['error'] = '沒有成交價'
         return r
-
-    def micro(self, j):
-        """微台一定要是名稱含「微」的獨立商品；不符合就回無資料，絕不改用大台。"""
-        code = j.get('micro')
-        if not code:
-            return blank('TMF', 'micro_future', '群益微台代碼還沒確認。' + (j.get('err') or ''), 'capital_tap')
-        r = self._one(j, code, 'TMF', 'micro_future')
-        tx = (j.get('quotes') or {}).get('TX00') or {}
-        if not r['error']:
-            if code.startswith(('TX', 'MTX')) or '微' not in r['name']:
-                return blank('TMF', 'micro_future', f'{code} 的名稱不是微台，拒絕使用', 'capital_tap')
-            same = ('last', 'open', 'high', 'low', 'volume')
-            if tx and r['volume'] and all(r[f] == tx.get(f) for f in same):
-                return blank('TMF', 'micro_future', '微台資料和大台完全相同，疑似代碼對應錯誤，拒絕使用', 'capital_tap')
-        return r
-
-    def stock_future(self, j, code, stock):
-        return self._one(j, code, code, 'stock_future') | {'underlying': stock}
 
 
 class Fugle:
@@ -302,7 +453,7 @@ class Fugle:
 
     def __init__(self, fetch=http_json, rpm=50, sleep=time.sleep):
         self.fetch, self.rpm, self.sleep = fetch, rpm, sleep
-        self.calls, self.lock = collections.deque(), threading.Lock()
+        self.calls, self.lock, self.beat = collections.deque(), threading.Lock(), 0.0   # beat：所有股票裡最新的來源時間
 
     def _get(self, path):
         key = os.environ.get('FUGLE_API_KEY', '').strip()
@@ -324,6 +475,8 @@ class Fugle:
         got = time.time()
         if q.get('symbol') != code or c.get('symbol') != code:
             return blank(code, 'stock', '回傳的股票代號不符', 'fugle')
+        if q.get('date') != c.get('date'):
+            return blank(code, 'stock', '報價和 K 線不是同一天', 'fugle')
         m1 = sorted([int(datetime.fromisoformat(b['date']).timestamp()), b['open'], b['high'], b['low'], b['close'], b['volume']]
                     for b in c.get('data') or [])
         bid, ask = (q.get('bids') or [{}])[0], (q.get('asks') or [{}])[0]
@@ -333,33 +486,59 @@ class Fugle:
                  open=num(q.get('openPrice')), high=num(q.get('highPrice')), low=num(q.get('lowPrice')),
                  bid=num(bid.get('price')), ask=num(ask.get('price')), volume=(q.get('total') or {}).get('tradeVolume'),
                  source_ts=ts / 1e6 if num(ts) else None, received_ts=got, m1=m1)
+        self.beat = max(self.beat, r['source_ts'] or 0)
+        got_v, tot = sum(b[5] for b in m1), num(r['volume'])
+        r['volume_ok'] = bool(tot and got_v and any(abs(got_v / tot / u - 1) <= .02 for u in (1, 1000, .001)))   # 張、股單位都接受
         if not r['last']:
             r['error'] = '沒有成交價'
         return r
 
+    def settle_cover(self, rows):
+        """K 線總量和報價總量相符，空白的分鐘才能當成「沒成交」；不符就不給 cover，空白一律算缺資料。"""
+        for r in rows:
+            r['feed_ts'] = self.beat or None
+            s = r['m1'] and session_of('stock', r['m1'][0][0])
+            if s and r.get('volume_ok'):
+                r['cover'] = [t for t in range(int(s[0]), int(min(s[1], self.beat)), 60) if t + 60 <= self.beat]
+        return rows
+
 
 # ---------------- 快照（四家共用） ----------------
 def finish(raw, now, trading):
-    """原始行情 → 對外格式；時效在這裡統一判斷。"""
+    """原始行情 → 對外格式。狀態：
+    fresh 即時｜no_recent_trade 有連線但一陣子沒成交｜outage 行情中斷｜missing 當盤有缺資料｜stale 過期或無法判斷
+    closed 非交易時段｜unavailable 沒有資料。只有 fresh 的 usable 是 true。"""
     ts = now.timestamp()
-    r = {k: v for k, v in raw.items() if k not in ('m1', 'source_ts', 'received_ts')}
-    src = raw.get('source_ts')
+    r = {k: v for k, v in raw.items() if k not in ('m1', 'cover', 'source_ts', 'received_ts', 'feed_ts', 'since')}
+    src, feed, m1 = raw.get('source_ts'), raw.get('feed_ts'), sorted(raw['m1'])
     age = None if src is None else round(ts - src, 1)
+    live = in_session(raw['kind'], now, trading)
+    ses = session_of(raw['kind'], ts) if live else session_of(raw['kind'], m1[-1][0]) if m1 else None
+    states, rows = {}, []
+    if ses:
+        upto = min(ses[1], (min(ts, feed or ts) if live else ses[1]) // 60 * 60)
+        states = minute_states(m1, raw.get('cover'), max(ses[0], raw.get('since') or 0), upto)
+        rows = [b for b in m1 if ses[0] <= b[0] <= ses[1] and b[0] + 60 <= ts]
+    count = {k: sum(v == k for v in states.values()) for k in ('trade', 'no_trade', 'outage', 'missing')}
     if raw['error']:
         st = 'unavailable'
-    elif not in_session(raw['kind'], now, trading):
+    elif not live:
         st = 'closed'
-    elif age is None or age > STALE[raw['kind']]:
+    elif age is None or feed is None:
         st = 'stale'
-    elif age < -60:
+    elif age < -5 or ts - feed < -5:
         st = 'stale'; r['error'] = '行情時間比電腦時間還晚，請檢查電腦時鐘'
+    elif ts - feed > max(FEED_LIMIT, STALE[raw['kind']] if raw['source'] == 'capital' else 0):
+        st = 'outage'
+    elif count['outage'] or count['missing']:
+        st = 'missing'
+    elif age > STALE[raw['kind']]:
+        st = 'no_recent_trade'
     else:
         st = 'fresh'
-    today = [b for b in raw['m1'] if b[0] >= raw['m1'][-1][0] - 20 * 3600]
-    done = [b for b in today if b[0] + 60 <= ts]
-    r['first_bar'] = iso(today[0][0]) if today else None
-    r.update(status=st, usable=st == 'fresh', source_time=iso(src), received_time=iso(raw.get('received_ts')), age_seconds=age,
-             bars_1m=show_bars(done[-45:], 1), bars_5m=show_bars(bars5(today, ts)[-60:], 5))
+    r['first_bar'] = iso(rows[0][0]) if rows else None
+    r.update(status=st, usable=st == 'fresh', source_time=iso(src), received_time=iso(raw.get('received_ts')), feed_time=iso(feed),
+             age_seconds=age, minutes=count, bars_1m=show_bars(rows[-45:], 1), bars_5m=show_bars(bars5(rows, ts, states)[-60:], 5))
     return r
 
 
@@ -384,35 +563,28 @@ class Market:
             self.log('warn', 'quote_unavailable', id=id_, reason=r['error'])
         return r
 
-    def fut_code(self, stock):
-        fc = ((load_json(self.cfg['sf_list'], {}).get('codes') or {}).get(stock) or {}).get('fc')
-        return fc + 'F00' if fc else None
-
-    def request_futures(self, stocks):
-        """告訴旁路要加訂哪些股期（代碼只從期交所清單來）。"""
-        codes = sorted({c for c in map(self.fut_code, stocks) if c})[:20]
-        save_json(os.path.join(self.cfg['feed_dir'], 'want.json'), {'codes': codes})
-        return codes
-
     def futures(self, stocks):
+        today = self.clock().date()
         try:
             j, why = self.tap.load(), None
         except ArenaError as e:
             j, why = {}, str(e)
-        out = [self._try('TMF', 'micro_future', lambda: blank('TMF', 'micro_future', why) if why else self.tap.micro(j))]
-        for s in stocks:
-            code = self.fut_code(s)
-            out.append(self._try(code or s + '期', 'stock_future', lambda: blank(
-                code or s + '期', 'stock_future', why or '期交所清單查不到這檔股期') if why or not code
-                else self.tap.stock_future(j, code, s)))
+        out = []
+        for kind, s in [('micro_future', None)] + [('stock_future', s) for s in stocks]:
+            id_ = 'TMF' if s is None else f'{s}F'
+            out.append(self._try(id_, kind, lambda: blank(id_, kind, why, 'capital_tap') if why else self.tap.future(j, kind, today, s)))
         return out
+
+    def stocks(self, codes):
+        rows = [self._try(c, 'stock', lambda c=c: self.fugle.stock(c)) for c in codes]
+        return self.fugle.settle_cover(rows)
 
     def build(self):
         """抓一次、凍結、編號。四家拿到的是同一個檔案的內容。"""
         with self.lock:
             now = self.clock()
             raws = [self._try('TX', 'index_future', self.watch.tx)] + self.futures(self.cfg['futures'])
-            raws += [self._try(c, 'stock', lambda c=c: self.fugle.stock(c)) for c in self.cfg['stocks']]
+            raws += self.stocks(self.cfg['stocks'])
             try:
                 overseas = self.watch.overseas()
             except Exception as e:
@@ -420,7 +592,7 @@ class Market:
             now = self.clock()
             body = dict(schema=1, as_of=now.isoformat(timespec='seconds'), timezone='Asia/Taipei',
                         trading_day=self.cal.is_trading_day(now.date()),
-                        bar_time='start 含、end 不含；只有已經走完的 K 棒',
+                        bar_time='start 含、end 不含；5 分 K 只列已經走完、而且五分鐘資料都完整的，缺的時段不可自己補',
                         rule='usable=false 的行情不可當成即時價；TMF 是微台，TX 是大台，不可互相代替；ref 是 source_time 那一天的前一日收盤，盤前看到的 last 是上一個交易日的收盤',
                         quotes=[finish(r, now, self.cal.is_trading_day) for r in raws], overseas=overseas)
             h = digest(body)
@@ -442,9 +614,8 @@ class Market:
         items = parse_plan(plan)
         st = [c for c in codes_in(items['現股當沖']) if c not in self.cfg['stocks']][:10]
         fu = [c for c in codes_in(items['個股期']) if c not in self.cfg['futures']][:6]
+        raws = self.stocks(st) + (self.futures(fu)[1:] if fu else [])
         now = self.clock()
-        raws = [self._try(c, 'stock', lambda c=c: self.fugle.stock(c)) for c in st]
-        raws += [r for r in (self.futures(fu)[1:] if fu else [])]
         return [finish(r, now, self.cal.is_trading_day) for r in raws]
 
 
@@ -533,92 +704,169 @@ def validate_plan(text, ai, version, day):
     return e
 
 
-# ---------------- 交卷（GitHub Contents API） ----------------
-class Submitter:
-    """第一版只能新建；第二版只能蓋掉「我們自己交、而且沒有人改過」的第一版。每次都回讀核對。"""
-    API = 'https://api.github.com/repos/'
+# ---------------- 交卷（只能新建，沒有任何覆蓋寫入的程式碼） ----------------
+class NeedsApproval(ArenaError):
+    """第二版要蓋掉第一版才能交；主辦人還沒核准，所以不送出。"""
 
-    def __init__(self, cfg, log, clock=now_tw, call=None, token=None):
+
+def blob_sha(text):
+    b = text.encode('utf-8')
+    return hashlib.sha1(b'blob %d\0' % len(b) + b).hexdigest()
+
+
+class Submitter:
+    """寫入只有一種：建立原本不存在的檔案（不帶 sha 的 PUT，檔案已存在時 GitHub 會拒絕）。
+    是不是自己交的，看 commit 訊息裡的一次性編號，不看內容像不像。"""
+    def __init__(self, cfg, log, clock=now_tw, api=None, token=None, sleep=None):
         g = cfg['github']
-        if not re.fullmatch(r'[\w.-]+/[\w.-]+', g['repo']):
-            raise ArenaError('repo 格式不對')
         self.repo, self.branch, self.mode = g['repo'], g['branch'], g.get('mode', 'test')
-        self.receipts = os.path.join(cfg['data_dir'], 'receipts_%s.json' % self.mode)
-        self.log, self.clock, self.token = log, clock, token
-        self.call = call or self._call
+        if not re.fullmatch(r'[\w.-]+/[\w.-]+', self.repo) or not re.fullmatch(r'[\w./-]+', self.branch) or '..' in self.branch:
+            raise ArenaError('repo 或 branch 格式不對')
         if self.mode not in ('test', 'live'):
             raise ArenaError('github.mode 只能是 test 或 live')
+        if self.mode == 'test' and self.branch in ('main', 'master'):
+            raise ArenaError('測試模式不能寫 main')
+        self.receipts = os.path.join(cfg['data_dir'], 'receipts_%s.json' % self.mode)
+        self.stop_file = os.path.join(cfg['feed_dir'], 'DISABLED')
+        self.log, self.clock, self.token, self.api = log, clock, token, api or self._api
+        self.sleep, self.lock = sleep or time.sleep, threading.Lock()
+        self._mode_ok()
+
+    def _mode_ok(self):
         if self.mode == 'live' and os.environ.get('ARENA_LIVE') != 'YES':
             raise ArenaError('正式模式要另外設定環境變數 ARENA_LIVE=YES')
 
-    def _call(self, method, path, payload=None):
+    def _api(self, method, rel, payload=None, timeout=20):
         tok = self.token or os.environ.get('ARENA_GITHUB_TOKEN', '').strip()
         if not tok:
             raise ArenaError('沒有設定 ARENA_GITHUB_TOKEN')
-        url = f'{self.API}{self.repo}/contents/{urllib.parse.quote(path)}'
-        if method == 'GET':
-            url += '?ref=' + urllib.parse.quote(self.branch, safe='')
-        return http_json(url, {'Authorization': 'Bearer ' + tok, 'X-GitHub-Api-Version': '2022-11-28'},
-                         payload, method, timeout=25, tries=3 if method == 'GET' else 1)   # PUT 不盲目重送，由下面回讀決定
+        return http_json(f'https://api.github.com/repos/{self.repo}{rel}',
+                         {'Authorization': 'Bearer ' + tok, 'X-GitHub-Api-Version': '2022-11-28'}, payload, method,
+                         timeout=timeout, tries=2 if method == 'GET' else 1)      # 寫入失敗不直接重送，先重新檢查一遍
 
-    def path(self, ai, day, run=''):
-        if ai not in AIS:
-            raise ArenaError('不認得的參賽者')
-        if self.mode == 'test':
-            return f'test/arena-bridge/{day.isoformat()}{"-" + run if run else ""}/{ai}.md'
+    def path(self, ai, version, day, run=''):
+        if ai not in AIS or version not in (1, 2):
+            raise ArenaError('不認得的參賽者或版本')
         if day != self.clock().date():
-            raise ArenaError('正式模式只能交今天的作業，不能動歷史檔案')
+            raise ArenaError('只能交今天的作業，不能動歷史檔案')
+        if self.mode == 'test':
+            if run and not re.fullmatch(r'\d{6}', run):
+                raise ArenaError('測試編號格式不對')
+            return f'test/arena-bridge/{day.isoformat()}{"-" + run if run else ""}/{ai}_v{version}.md'
+        if run:
+            raise ArenaError('正式模式沒有測試編號')
         return f'{day.isoformat()}/{ai}.md'
+
+    def seconds_left(self, day, window):
+        if window is None:
+            if self.mode != 'test':
+                raise ArenaError('正式模式一定要有交卷時段')
+            return 60
+        now = self.clock()
+        a, b = (datetime.combine(day, datetime.strptime(x, '%H:%M').time(), TW) for x in window)
+        if now < a:
+            raise ArenaError('還沒到交卷時間')
+        left = (b - now).total_seconds() - CUTOFF_MARGIN
+        if left <= 0:
+            raise ArenaError('已經截止，不交')
+        return left
+
+    def preflight(self, ai, version, day, run, window):
+        """每次寫入（包括重試）前全部重做一次。"""
+        if os.path.exists(self.stop_file):
+            raise ArenaError('橋接已停用')
+        self._mode_ok()
+        path = self.path(ai, version, day, run)
+        self.seconds_left(day, window)
+        r = self.api('GET', '')
+        if r.get('full_name', '').lower() != self.repo.lower() or r.get('archived') or r.get('disabled'):
+            raise ArenaError('repo 不符或已封存')
+        if not (r.get('permissions') or {}).get('push'):
+            raise ArenaError('這個 token 沒有寫入權限')
+        if self.mode == 'live' and self.branch != r.get('default_branch'):
+            raise ArenaError('正式模式只能交到預設分支')
+        if self.mode == 'test' and self.branch == r.get('default_branch'):
+            raise ArenaError('測試模式不能寫預設分支')
+        if self.api('GET', '/branches/' + urllib.parse.quote(self.branch, safe='')).get('name') != self.branch:
+            raise ArenaError('分支不符')
+        return path
+
+    def _rel(self, path):
+        return '/contents/' + urllib.parse.quote(path)
 
     def read(self, path):
         try:
-            d = self.call('GET', path)
+            d = self.api('GET', f'{self._rel(path)}?ref={urllib.parse.quote(self.branch, safe="")}')
         except HttpError as e:
             if e.code == 404:
-                return None, None
+                return None
             raise
-        return base64.b64decode(d['content']).decode('utf-8'), d['sha']
+        return d['sha']
 
-    def submit(self, ai, version, text, day, run='', tries=3):
-        path = self.path(ai, day, run)
-        rec = load_json(self.receipts, {})
-        old = rec.get(path) or {}
-        for i in range(tries):
-            cur, sha = self.read(path)
-            if cur == text:                                   # 上一次其實有寫進去，只是回應沒收到
-                return self._done(rec, path, version, sha, old.get('commit') if i == 0 else 'confirmed-by-readback', text)
-            if version == 1 and cur is not None:
-                raise ArenaError(f'{path} 已經有作業，不覆蓋')
-            if version == 2 and cur is not None and sha != old.get('sha'):
-                raise ArenaError(f'{path} 不是本程式交的版本，或已被別人修改，不覆蓋')
-            body = {'message': f'{"[測試] " if self.mode == "test" else ""}{AIS[ai]} 第{"一" if version == 1 else "二"}版：{path}',
-                    'content': base64.b64encode(text.encode()).decode(), 'branch': self.branch}
-            if sha:
-                body['sha'] = sha
-            commit = None
-            try:
-                commit = self.call('PUT', path, body)['commit']['sha']
-            except HttpError as e:
-                if e.code not in (409, 422, 429) and e.code < 500:
+    def owned(self, path, nonce, sha):
+        """檔案內容是這次送的、只有一個 commit、而且那個 commit 帶著這次的編號，才算自己交的。"""
+        q = urllib.parse.quote
+        cs = self.api('GET', f'/commits?path={q(path, safe="")}&sha={q(self.branch, safe="")}&per_page=5')
+        if len(cs) == 1 and nonce in cs[0]['commit']['message'] and self.read(path) == sha:
+            return cs[0]
+        return None
+
+    def submit(self, ai, version, text, day, run='', window=None, tries=3):
+        with self.lock:
+            bad = validate_plan(text, ai, version, day)
+            if bad:
+                raise ArenaError('作業不合格：' + '；'.join(bad))
+            path = self.path(ai, version, day, run)
+            rec, key = load_json(self.receipts, {}), f'{day}{run}/{ai}/v{version}'
+            old = rec.get(key) or {}
+            if old.get('state') == 'done':
+                raise ArenaError(f'{key} 已經交過，不重複提交')
+            for i in range(tries):
+                try:
+                    self.preflight(ai, version, day, run, window)
+                except ArenaError:                                 # 不能再寫了，但先確認上一次是不是其實寫成功（只讀）
+                    c = old.get('nonce') and self.owned(path, old['nonce'], old['sha'])
+                    if c:
+                        return self._done(rec, key, old, c, day, window)
                     raise
-                self.log('warn', 'submit_retry', path=path, error=str(e))
-            except ArenaError as e:
-                self.log('warn', 'submit_retry', path=path, error=str(e))
-            back, bsha = self.read(path)
-            if back == text:
-                return self._done(rec, path, version, bsha, commit or 'confirmed-by-readback', text)
-            if i + 1 < tries:
-                time.sleep(2 ** i)
-        raise ArenaError(f'{path} 提交後回讀不一致')
+                cur = self.read(path)
+                if cur is not None:
+                    c = old.get('nonce') and self.owned(path, old['nonce'], old['sha'])
+                    if c:                                          # 上次其實寫進去了，只是沒收到回應
+                        return self._done(rec, key, old, c, day, window)
+                    if self.mode == 'live' and version == 2:
+                        raise NeedsApproval(f'{path} 已經有第一版；覆蓋機制還沒核准，第二版只存本機')
+                    raise ArenaError(f'{path} 已經存在而且不是這次交的，不覆蓋')
+                nonce = os.urandom(16).hex()
+                old = dict(state='pending', path=path, ai=ai, version=version, branch=self.branch, nonce=nonce, sha=blob_sha(text))
+                rec[key] = old; save_json(self.receipts, rec)      # 先記下編號再送，當機後才查得出是不是自己的
+                body = {'message': f'{"[測試] " if self.mode == "test" else ""}{AIS[ai]} 第{"一二"[version - 1]}版：{path}\n\narena-bridge: {nonce}',
+                        'content': base64.b64encode(text.encode()).decode(), 'branch': self.branch}
+                try:
+                    self.api('PUT', self._rel(path), body, timeout=max(1, min(20, self.seconds_left(day, window))))
+                except HttpError as e:
+                    if e.code not in (409, 422, 429) and e.code < 500:
+                        raise
+                    self.log('warn', 'submit_retry', path=path, error=str(e))
+                except ArenaError as e:
+                    self.log('warn', 'submit_retry', path=path, error=str(e))
+                for k in range(3):                                 # 只有讀，不受截止時間影響
+                    c = self.owned(path, nonce, old['sha'])
+                    if c:
+                        return self._done(rec, key, old, c, day, window)
+                    if self.read(path) is None and k:
+                        break
+                    self.sleep(1 + k)
+            raise ArenaError(f'{path} 沒有交成功')
 
-    def _done(self, rec, path, version, sha, commit, text):
-        r = dict(path=path, version=version, sha=sha, commit=commit, verified=True,
-                 text_sha256=hashlib.sha256(text.encode()).hexdigest(), at=self.clock().isoformat(timespec='seconds'))
-        rec[path] = r; save_json(self.receipts, rec)
-        hist = os.path.join(os.path.dirname(self.receipts), 'submissions.jsonl')
-        with open(hist, 'a', encoding='utf-8') as f:
+    def _done(self, rec, key, old, c, day, window):
+        t = datetime.fromisoformat(c['commit']['committer']['date'].replace('Z', '+00:00')).astimezone(TW)
+        late = bool(window) and t > datetime.combine(day, datetime.strptime(window[1], '%H:%M').time(), TW)
+        r = dict(old, state='done', commit=c['sha'], committed_at=t.isoformat(timespec='seconds'), late=late, verified=True)
+        rec[key] = r; save_json(self.receipts, rec)
+        with open(os.path.join(os.path.dirname(self.receipts), 'submissions.jsonl'), 'a', encoding='utf-8') as f:
             f.write(json.dumps(dict(r, mode=self.mode), ensure_ascii=False) + '\n')
-        self.log('info', 'submitted', **r)
+        self.log('error' if late else 'info', 'submitted_late' if late else 'submitted', **r)
         return r
 
 
@@ -704,12 +952,12 @@ class Runner:
             except OSError:
                 pass
         snap = self.frozen(version, day)
-        if version == 2 and not any(q['usable'] for q in snap['quotes']):
+        if version == 2 and not any(q['id'] == 'TX' and q['usable'] for q in snap['quotes']):
             try:
                 os.remove(self.dir(day, 'v2_snapshot.json'))      # 全部過期：可能臨時休市或斷線，下次重抓
             except OSError:
                 pass
-            raise ArenaError('開盤後沒有任何一筆即時行情（臨時休市或斷線），不交第二版')
+            raise ArenaError('大台沒有即時且完整的行情（臨時休市、斷線或缺資料），不交第二版')
         if not os.path.exists(base + '_prompt.md'):
             prompt = make_prompt(ai, version, day, self.rules(), snap, own, self.market.extra(own) if own else ())
             os.makedirs(self.dir(day), exist_ok=True)
@@ -734,13 +982,19 @@ class Runner:
             with open(base + '_rejected.md', 'w', encoding='utf-8') as f:
                 f.write(text)
             raise ArenaError('作業格式不合格：' + '；'.join(bad))
-        if self.sub.mode == 'live' and self.clock().strftime('%H:%M') >= (V1_END if version == 1 else V2_END):
-            raise ArenaError('產生完已經過截止時間，不交')
         with open(base + '.md', 'w', encoding='utf-8') as f:
             f.write(text)
-        return self.sub.submit(ai, version, text, day)
+        try:
+            return self.sub.submit(ai, version, text, day, window=(V1_OPEN, V1_END) if version == 1 else (V2_OPEN, V2_END))
+        except NeedsApproval as e:
+            self.log('error', 'v2_held', ai=ai, reason=str(e), file=base + '.md')
+            return {'state': 'held', 'file': base + '.md'}
 
     def tick(self):
+        if os.path.exists(self.sub.stop_file):
+            self.once('off', 'warn', 'disabled')
+            return
+        self.said.discard('off')
         now = self.clock(); day, hm = now.date(), now.strftime('%H:%M')
         td = self.cal.is_trading_day(day)
         if td is not True:
@@ -757,8 +1011,6 @@ class Runner:
                 r = self.job(ai, ver, day)
                 if r:
                     done[k] = r; save_json(self.state_path, st)
-                    if ver == 1:
-                        self.want_futures(day)
             except Exception as e:                                # 一家失敗不影響其他家
                 self.next_try[k] = time.time() + 45
                 self.log('error', 'job_failed', job=k, error=redact(e)[:300])
@@ -770,20 +1022,14 @@ class Runner:
         if hm >= SETTLE_AT and 'settle' not in done and time.time() >= self.next_try.get('settle', 0):
             try:
                 import arena_settle
-                done['settle'] = arena_settle.run_day(self, day); save_json(self.state_path, st)
+                r = arena_settle.run_day(self, day)
+                if r['ready'] or hm >= SETTLE_GIVE_UP:             # 資料不完整就每 5 分鐘重試，最後仍不完整就留「不能結算」
+                    done['settle'] = r; save_json(self.state_path, st)
+                else:
+                    self.next_try['settle'] = time.time() + 300
             except Exception as e:
                 self.next_try['settle'] = time.time() + 300
                 self.log('error', 'settle_failed', error=redact(e)[:300])
-
-    def want_futures(self, day):
-        stocks = list(self.cfg['futures'])
-        for ai in self.cfg['ais']:
-            try:
-                with open(self.dir(day, f'{ai}_v1.md'), encoding='utf-8') as f:
-                    stocks += codes_in(parse_plan(f.read())['個股期'])
-            except OSError:
-                pass
-        self.market.request_futures(stocks)
 
 
 # ---------------- 唯讀介面（只給本機） ----------------
@@ -862,6 +1108,8 @@ def test_plan(ai, version, day):
 def submit_test(cfg, log, sub=None):
     cfg = dict(cfg, github=dict(cfg['github'], mode='test'))      # 不論設定檔怎麼寫，這個指令只寫測試路徑
     sub = sub or Submitter(cfg, log)
+    if sub.mode != 'test':
+        raise ArenaError('這個指令只能用測試模式')
     day, run, out = sub.clock().date(), f'{sub.clock():%H%M%S}', []
     for ai in AIS:
         for v in (1, 2):
@@ -878,23 +1126,39 @@ def main(argv):
         if hasattr(s, 'reconfigure'):
             s.reconfigure(errors='replace')                       # Windows 主控台印不出的字不要讓程式停掉
     cmd = argv[0] if argv else ''
-    if cmd not in ('probe', 'snapshot', 'submit-test', 'run', 'settle'):
+    codes = {'trial-code', 'verify-code', 'approve-code'}
+    if cmd not in {'probe', 'snapshot', 'submit-test', 'run', 'settle', 'disable', 'enable'} | codes or (cmd in codes and len(argv) != 2):
         print(__doc__); return 2
     cfg = load_config(os.environ.get('ARENA_CONFIG'))
     log = Log(os.path.join(cfg['data_dir'], 'logs'))
+    stop = os.path.join(cfg['feed_dir'], 'DISABLED')
+    if cmd in ('disable', 'enable'):
+        if cmd == 'disable':
+            save_json(stop, {'at': now_tw().isoformat(timespec='seconds')})
+        elif os.path.exists(stop):
+            os.remove(stop)
+        print('橋接已停用' if cmd == 'disable' else '橋接已啟用'); return 0
+    if cmd in codes:
+        code = argv[1].strip().upper()
+        if not re.fullmatch(r'[A-Z0-9]{3,12}', code):
+            raise ArenaError('代碼格式不對')
+        if cmd == 'trial-code':
+            save_json(os.path.join(cfg['feed_dir'], 'trial.json'), {'code': code})
+            print(f'已登記 {code}。看盤程式會在日盤、夜盤都沒有交易時試一次，結果在 trials.json')
+            return 0
+        print(json.dumps((verify_code if cmd == 'verify-code' else approve_code)(cfg, code), ensure_ascii=False, indent=1))
+        return 0
     if cmd == 'submit-test':
         r = submit_test(cfg, log)
         print(f'通過：{len(r)} 次提交都回讀一致'); return 0
     r = Runner(cfg, log)
     if cmd == 'probe':
-        r.market.request_futures(cfg['futures'])
         return 0 if probe(r.market) else 1
     if cmd == 'snapshot':
         print(r.market.build()['snapshot_id']); return 0
     if cmd == 'settle':
         import arena_settle
         print(arena_settle.run_day(r, date.fromisoformat(argv[1]) if len(argv) > 1 else now_tw().date())); return 0
-    r.market.request_futures(cfg['futures'])
     srv = make_server(r.market, cfg['port'])                      # Port 已被占用會直接失敗＝不會重複執行
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     log('info', 'started', port=cfg['port'], mode=r.sub.mode)
