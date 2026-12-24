@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 """第四輪的回歸測試（GPT 第三輪審核的 8 項）＋第一階段檢查檔。離線執行。"""
-import importlib.util, inspect, json, os, ssl, sys, unittest
+import importlib.util, inspect, io, json, os, ssl, sys, unittest
 from datetime import date, datetime, timedelta
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_arena as T, test_round3 as R
 from test_arena import DAY, Cal, Q, Stocks, ab, at, quiet, raw, st, tap, ts
-import stage1
+import stage1, stage2_prep
 
 
 class N1Authorization(R.DayH):
@@ -197,19 +197,116 @@ class N8Clock(T.Base):
         s, slept = self.market(30, True); self.assertEqual((slept, s['quotes'][0]['status']), ([], 'stale'))
 
 
-class TwseCertificate(unittest.TestCase):
-    def test_only_format_check_relaxed(self):
-        c = ab.lenient_context(); self.assertEqual((c.verify_mode, c.check_hostname, c.verify_flags & ssl.VERIFY_X509_STRICT), (ssl.CERT_REQUIRED, True, 0))
+class HolidayTls(T.Base):
+    """證交所憑證：先嚴格，只有確認缺 SKI 才用相容模式。"""
+    def go(self, reason, url=ab.HOLIDAY_URL):
+        logs, got = [], []
+        def strict(u, *a, **k):
+            if reason: raise ab.CertError('www.twse.com.tw', reason)
+            return 'strict'
+        with mock.patch.object(ab, 'http_json', strict), mock.patch.object(ab, '_compat_get', lambda u: got.append(u) or 'compat'):
+            try: r = ab.holiday_json(url, lambda lv, ev, **k: logs.append((ev, k['reason'])))
+            except ab.CertError as e: r = e.reason
+        return r, got, logs
 
-    def test_only_twse_uses_it(self):
-        self.assertEqual(ab.LENIENT_HOSTS, {'www.twse.com.tw'}); used = []
-        def fake(n):
-            def op(req, timeout=0): used.append(n); raise ab.urllib.error.HTTPError(req.full_url, 404, '', {}, None)
-            return T.types.SimpleNamespace(open=op)
-        with mock.patch.object(ab, '_lenient', fake('寬')), mock.patch.object(ab, '_opener', fake('嚴')):
-            for u in (ab.Calendar.URL, 'https://api.github.com/x', ab.Fugle.BASE, 'https://openapi.taifex.com.tw/x', 'https://www.twse.com.tw.evil.example/x'):
-                with self.assertRaises(ab.HttpError): ab.http_json(u)
-        self.assertEqual(used, ['寬', '嚴', '嚴', '嚴', '嚴'])
+    def test_strict_first_and_only_missing_ski_falls_back(self):
+        self.assertEqual(self.go(None), ('strict', [], []))
+        self.assertEqual(self.go(ab.NO_SKI), ('compat', [ab.HOLIDAY_URL], [('tls_compat', ab.NO_SKI)]))
+        for why in ('certificate has expired', 'unable to get local issuer certificate', 'Missing Authority Key Identifier', 'self-signed certificate', "Hostname mismatch, certificate is not valid for 'www.twse.com.tw'."):
+            self.assertEqual(self.go(why), (why, [], []))
+        u = 'https://www.twse.com.tw/other'; self.assertEqual(self.go(ab.NO_SKI, u), (ab.NO_SKI, [], []))
+
+    def test_compat_mode_is_narrow(self):
+        c = ab.compat_context(); self.assertEqual((c.verify_mode, c.check_hostname, c.verify_flags & ssl.VERIFY_X509_STRICT), (ssl.CERT_REQUIRED, True, 0))
+        self.assertTrue(ab.HOLIDAY_URL.startswith('https://www.twse.com.tw/'))
+        with mock.patch.object(ab.urllib.request, 'build_opener', side_effect=AssertionError('不該連線')):
+            for u in ('http://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?response=json', 'https://www.twse.com.tw/', 'https://api.github.com/', ab.HOLIDAY_URL + '&x=1'):
+                with self.assertRaisesRegex(ab.ArenaError, '只限'): ab._compat_get(u)
+        seen = []
+        def build(*h):
+            self.assertTrue(any(isinstance(x, ab._NoRedirect) for x in h))
+            return T.types.SimpleNamespace(open=lambda req, timeout: (seen.append((req.get_method(), dict(req.headers))), io.BytesIO(b'{}'))[1])
+        with mock.patch.object(ab.urllib.request, 'build_opener', build), mock.patch.dict(os.environ, FUGLE_API_KEY='k' * 20): self.assertEqual(ab._compat_get(ab.HOLIDAY_URL), {})
+        self.assertEqual(seen[0][0], 'GET'); self.assertNotIn('k' * 20, str(seen)); self.assertEqual(set(seen[0][1]), {'Accept', 'User-agent'})
+
+    def test_cert_error_not_retried_and_never_relaxed_elsewhere(self):
+        n = []
+        def op(req, timeout=0): n.append(1); e = ssl.SSLCertVerificationError(1, 'x'); e.verify_message = ab.NO_SKI; raise ab.urllib.error.URLError(e)
+        with mock.patch.object(ab, '_opener', T.types.SimpleNamespace(open=op)), mock.patch.object(ab, '_compat_get', side_effect=AssertionError('不該放寬')):
+            for u in ('https://api.github.com/x', ab.Fugle.BASE):
+                with self.assertRaises(ab.CertError): ab.http_json(u)
+        self.assertEqual(len(n), 2)
+
+    def test_calendar_records_compat(self):
+        logs = []; J = {'data': [['2026-12-25', '行憲紀念日']]}
+        with mock.patch.object(ab, 'http_json', side_effect=ab.CertError('www.twse.com.tw', ab.NO_SKI)), mock.patch.object(ab, '_compat_get', lambda u: J):
+            c = ab.Calendar(os.path.join(self.tmp, 'h.json'), log=lambda lv, ev, **k: logs.append(ev), clock=lambda: at('10:00')); self.assertIs(c.is_trading_day(DAY), True); self.assertIs(c.is_trading_day(date(2026, 12, 25)), False)
+        self.assertEqual(logs, ['tls_compat'])
+
+
+class Stage1Verdict(T.Base):
+    def market(self, step=35, src=None, day=True, hm='10:00'):
+        self.now = at(hm); cal = Cal(); cal.is_trading_day = lambda d: day
+        s = src or (lambda: self.now.timestamp() - 1); w = T.types.SimpleNamespace(tx=lambda: raw('index_future', src=s()) | {'id': 'TX'}, overseas=lambda: [])
+        def sleep(x): self.now += timedelta(seconds=step)
+        return ab.Market(self.cfg, cal, quiet, watch=w, fugle=Stocks(s), clock=lambda: self.now, sleep=quiet), sleep
+
+    def rows(self, stocks=('2303',), **k):
+        m, sleep = self.market(**k); return stage1.quotes(m, stocks=stocks, sleep=sleep)
+
+    def test_live_needs_moving_time(self):
+        self.assertEqual(stage1.verdict(self.rows()), (0, '全部通過'))
+        t = ts('10:00') - 1; r = self.rows(src=lambda: t); self.assertEqual(stage1.verdict(r)[0], 2); self.assertIn('沒有前進', str(r))       # 資料停住
+        t2 = ts('10:00') - 400; self.assertEqual(stage1.verdict(self.rows(src=lambda: t2))[0], 1)
+
+    def test_not_live_is_never_all_pass(self):
+        for k in (dict(hm='14:30', src=lambda: ts('13:29')), dict(day=False, src=lambda: ts('13:29', date(2026, 12, 24)))):
+            c, text = stage1.verdict(self.rows(**k)); self.assertEqual(c, 2, text); self.assertIn('不算全部通過', text)
+
+    def test_unknown_calendar_fails_and_closed_not_counted(self):
+        r = self.rows(day=None, src=lambda: ts('10:00') - 1); self.assertEqual(stage1.verdict(r)[0], 1); self.assertFalse([x for ok, x in r if ok is True])
+
+    def test_no_fugle_key_is_not_pass(self):
+        r = self.rows(stocks=None); self.assertEqual(stage1.verdict(r)[0], 2); self.assertTrue(all(ok is None for ok, x in r if x.startswith('2303')))
+
+    def test_readable_rules(self):
+        q = dict(status='closed', last=1, bars_1m=[1], minutes=dict(missing=0, outage=0), kind='stock', first_bar='2026-12-24T09:00:00+08:00'); f = stage1.readable
+        self.assertTrue(f(q, False)); self.assertIsNone(f(q, None))
+        for k in (dict(last=None), dict(bars_1m=[]), dict(minutes=dict(missing=1, outage=0)), dict(first_bar='2026-12-24T09:01:00+08:00'), dict(status='missing')): self.assertFalse(f(q | k, False), k)
+
+    def test_missing_quote_fails(self):
+        self.assertFalse(stage1.live_rows([{'quotes': []}], [('stock', '2303')])[0][0])
+
+    def test_too_few_tests_is_not_pass(self):
+        with mock.patch.object(unittest.TestLoader, 'discover', lambda *a, **k: unittest.TestSuite()): self.assertEqual(stage1.verdict(stage1.offline())[0], 1)
+
+
+class Stage2Prep(T.Base):
+    SRC = ("import time\np1 = skQ = _rc = None\n" + T.SKELETON).replace('\n', '\r\n')
+
+    def go(self, src=None, name='watch_tx.py', extra=None):
+        d = os.path.join(self.tmp, 'app'); os.makedirs(d, exist_ok=True); p = os.path.join(d, name)
+        with open(p, 'w', encoding='utf-8', newline='') as f: f.write(self.SRC if src is None else src)
+        extra and open(os.path.join(d, extra), 'w').close(); before = (sorted(os.listdir(d)), stage2_prep.sha(p), os.stat(p).st_mtime_ns)
+        rows = stage2_prep.rehearse(p, os.path.join(self.tmp, 'bak')); self.assertEqual((sorted(os.listdir(d)), stage2_prep.sha(p), os.stat(p).st_mtime_ns), before); return rows
+
+    def test_original_untouched_and_backup_exact(self):
+        r = self.go(); self.assertFalse([x for ok, x in r if ok is False], r)
+        b = os.path.join(self.tmp, 'bak'); self.assertEqual(stage2_prep.sha(os.path.join(b, os.listdir(b)[0], 'watch_tx.py')), stage2_prep.sha(os.path.join(self.tmp, 'app', 'watch_tx.py')))
+
+    def test_incompatible_versions_stop(self):
+        T_ = '# [arena_' + 'tap]'
+        for src, why in ((self.SRC.replace('health.install()', ''), '不相容'), (self.SRC + T_, '已經有掛勾'), (self.SRC.replace('def quote(s, d)', 'def quote(s, x)'), '找不到 d')): self.assertIn(why, str([x for ok, x in self.go(src) if ok is False]))
+        self.assertIn('不是 watch_tx.py', self.go(name='other.py')[0][1]); self.assertIn('要先確認來源', str(self.go(extra='arena_tap.py')))
+
+    def test_broken_hook_detected(self):
+        with mock.patch.object(tap, 'merge', lambda want, p1: ['TM01'] + want): self.assertTrue([x for ok, x in self.go(self.sync()) if ok is False])
+
+    def sync(self): return self.SRC.replace('list(BASE)', 'list(CODES) + list(lg)').replace('def page1_sync():\r\n', "def page1_sync():\r\n    if time.time() - p1['t'] < 10: return\r\n    p1['t'] = time.time()\r\n")
+
+    def test_simulation_runs_and_cannot_touch_files(self):
+        r = self.go(self.sync()); self.assertTrue(all(ok is True for ok, _ in r), r)
+        r = self.go(self.sync().replace("    key = ','.join(want)", "    open('x')\r\n    key = ','.join(want)")); self.assertIn('open', str([x for ok, x in r if ok is None]))
 
 
 class Stage1(T.Base):
@@ -242,7 +339,7 @@ class Stage1(T.Base):
     def test_holiday_failure_reason_shown(self):
         cal = Cal(); cal.is_trading_day = lambda d: None
         w = T.types.SimpleNamespace(tx=lambda: raw('index_future', src=ts('10:00') - 1) | {'id': 'TX'}, overseas=lambda: [])
-        out = str(stage1.quotes(ab.Market(self.cfg, cal, quiet, watch=w, fugle=Stocks(lambda: ts('10:00') - 1), clock=lambda: at('10:00')), ['憑證錯誤'])); self.assertIn('原因=憑證錯誤', out); self.assertIn('先當成非交易時段', out)
+        out = str(stage1.quotes(ab.Market(self.cfg, cal, quiet, watch=w, fugle=Stocks(lambda: ts('10:00') - 1), clock=lambda: at('10:00')), ['憑證錯誤'])); self.assertIn('原因=憑證錯誤', out); self.assertIn('不能判定', out)
 
     def test_future_minutes_not_counted_missing(self):
         r = ab.finish(raw('index_future', src=ts('10:00') - 1, m1=[[int(ts('09:58')), 1, 1, 1, 1, 1], [int(ts('09:59')), 1, 1, 1, 1, 1]]) | {'since': ts('09:58'), 'cover': None}, at('10:00'), lambda d: None)
@@ -250,7 +347,7 @@ class Stage1(T.Base):
 
     def test_quotes_report_has_no_price(self):
         w = T.types.SimpleNamespace(tx=lambda: raw('index_future', src=ts('10:00') - 1, last=38123.0) | {'id': 'TX'}, overseas=lambda: [])
-        mk = ab.Market(self.cfg, Cal(), quiet, watch=w, fugle=Stocks(lambda: ts('10:00') - 1), clock=lambda: at('10:00')); out = stage1.quotes(mk)
+        mk = ab.Market(self.cfg, Cal(), quiet, watch=w, fugle=Stocks(lambda: ts('10:00') - 1), clock=lambda: at('10:00')); out = stage1.quotes(mk, sleep=quiet)
         self.assertNotIn('38123', json.dumps(out, ensure_ascii=False)); self.assertTrue(any('TX' in x for _, x in out))
 
 

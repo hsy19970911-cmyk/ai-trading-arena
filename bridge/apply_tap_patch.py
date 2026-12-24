@@ -64,6 +64,9 @@ def main(argv):
     if '--apply' in argv or '--undo' in argv:
         bak = f'{path}.{datetime.now():%Y%m%d_%H%M%S}.bak'
         shutil.copy2(path, bak); dst = path
+        with open(bak, encoding='utf-8', newline='') as f:
+            if f.read() != text:
+                raise SystemExit('備份和原檔不同，沒有動原檔')
         print('原檔備份：', bak)
     else:
         dst = os.path.splitext(path)[0] + '.patched.py'

@@ -6,3 +6,5 @@ arena_feed/
 *.patched.py
 __pycache__/
 stage1_report.txt
+stage2_prep_report.txt
+arena_backup/

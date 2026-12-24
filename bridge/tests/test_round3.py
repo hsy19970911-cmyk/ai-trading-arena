@@ -392,7 +392,10 @@ class Safety(DayH):
         box = os.path.join(self.cfg['inbox_dir'], str(DAY)); os.makedirs(box)
         for ai in ('gpt', 'claude', 'muse'):
             with open(os.path.join(box, f'{ai}_v2.md'), 'w', encoding='utf-8') as f: f.write(ab.test_plan(ai, 2, DAY))
-        t = time.time(); r.tick(); r.tick(); self.assertLess(time.time() - t, 5); self.assertEqual(len(gh.puts), 3)
+        t = time.time(); r.tick(); r.tick(); self.assertLess(time.time() - t, 5)
+        for x in threading.enumerate():                                                               # 電腦很忙時，讓另外三家做完再檢查
+            if x.name.endswith('_v2') and x.name != 'gemini_v2': x.join(20)
+        self.assertEqual(len(gh.puts), 3)
         self.assertEqual(sum(x.name == 'gemini_v2' for x in threading.enumerate()), 1)                # 卡住的不會重複開
 
     def test_stricter_plans(self):

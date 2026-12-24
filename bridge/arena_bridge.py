@@ -100,24 +100,18 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 _opener = urllib.request.build_opener(_NoRedirect())
-
-
-def lenient_context():
-    """證交所的憑證少了 Subject Key Identifier，Python 3.13 起的嚴格格式檢查不接受（12/25 在主辦人電腦實際遇到）。
-    只關掉這項格式檢查；憑證來源、期限、網址是否相符都照常驗證。"""
-    c = ssl.create_default_context()
-    c.verify_flags &= ~ssl.VERIFY_X509_STRICT
-    return c
-
-
-LENIENT_HOSTS = {'www.twse.com.tw'}      # 只有這個網站，其他一律嚴格
-_lenient = urllib.request.build_opener(urllib.request.HTTPSHandler(context=lenient_context()), _NoRedirect())
 _local = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
 
 class HttpError(ArenaError):
     def __init__(self, code, msg):
         super().__init__(f'HTTP {code} {msg}'); self.code = code
+
+
+class CertError(ArenaError):
+    """憑證驗證失敗。reason 是 OpenSSL 給的原因。"""
+    def __init__(self, host, reason):
+        super().__init__(f'{host} 憑證驗證失敗：{reason}'); self.reason = reason
 
 
 def http_json(url, headers=None, payload=None, method=None, timeout=20, tries=3, local=False, sleep=time.sleep, before=None):
@@ -132,7 +126,7 @@ def http_json(url, headers=None, payload=None, method=None, timeout=20, tries=3,
             before()
         try:
             req = urllib.request.Request(url, data=data, headers=h, method=method)
-            with (_local if local else _lenient if host in LENIENT_HOSTS else _opener).open(req, timeout=timeout) as r:
+            with (_local if local else _opener).open(req, timeout=timeout) as r:
                 return json.loads(r.read().decode('utf-8'))
         except urllib.error.HTTPError as e:
             err = HttpError(e.code, host)
@@ -140,6 +134,9 @@ def http_json(url, headers=None, payload=None, method=None, timeout=20, tries=3,
                 raise err from None
             wait = e.headers.get('Retry-After') if e.headers else None
         except (OSError, ValueError) as e:
+            why = getattr(e, 'reason', e)
+            if isinstance(why, ssl.SSLCertVerificationError):     # 重試也不會變好，直接失敗
+                raise CertError(host, why.verify_message) from None
             err, wait = ArenaError(redact(f'{host} {type(e).__name__}: {e}')), None
         if wait and wait.isdigit() and int(wait) > 30:
             break                                                 # 對方要求等很久：不提早硬試，交給下一輪
@@ -149,11 +146,47 @@ def http_json(url, headers=None, payload=None, method=None, timeout=20, tries=3,
 
 
 # ---------------- 交易日 ----------------
+HOLIDAY_URL = 'https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?response=json'
+NO_SKI = 'Missing Subject Key Identifier'
+
+
+def compat_context():
+    """只關掉 Python 3.13 起預設的嚴格格式檢查；信任鏈、有效期限、網域是否相符都照常驗證。"""
+    c = ssl.create_default_context()
+    c.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    return c
+
+
+def _compat_get(url):
+    """相容模式：只能 GET 證交所公開休市日這一個網址，不帶任何金鑰，也不跟著轉址。"""
+    if url != HOLIDAY_URL:
+        raise ArenaError('相容模式只限證交所休市日查詢')
+    op = urllib.request.build_opener(urllib.request.HTTPSHandler(context=compat_context()), _NoRedirect())
+    try:
+        with op.open(urllib.request.Request(url, headers={'Accept': 'application/json', 'User-Agent': 'arena-bridge'}, method='GET'), timeout=20) as r:
+            return json.loads(r.read().decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        raise HttpError(e.code, 'www.twse.com.tw') from None
+
+
+def holiday_json(url, log=lambda *a, **k: None):
+    """每次都先用嚴格驗證。只有確認是「憑證缺少 Subject Key Identifier」才改用相容模式，而且一定留下紀錄。
+    其他憑證錯誤（過期、來源不信任、網域不符、缺別的欄位）一律照樣失敗。"""
+    try:
+        return http_json(url)
+    except CertError as e:
+        if e.reason != NO_SKI or url != HOLIDAY_URL:
+            raise
+        log('warn', 'tls_compat', host='www.twse.com.tw', reason=e.reason, relaxed='VERIFY_X509_STRICT')
+        return _compat_get(url)
+
+
 class Calendar:
     """證交所休市日，每天重查。當天查不到就回傳 None（不確定），不沿用前幾天的舊資料；排程一律停止。"""
-    URL = 'https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?response=json'
+    URL = HOLIDAY_URL
 
-    def __init__(self, cache, extra_closed=(), fetch=http_json, log=lambda *a, **k: None, clock=now_tw):
+    def __init__(self, cache, extra_closed=(), fetch=None, log=lambda *a, **k: None, clock=now_tw):
+        fetch = fetch or (lambda url: holiday_json(url, log))
         self.cache, self.extra, self.fetch, self.log, self.clock = cache, set(extra_closed), fetch, log, clock
         self.tried = 0
 

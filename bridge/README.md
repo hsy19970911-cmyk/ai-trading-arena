@@ -18,6 +18,9 @@ AI 不會連進電腦；唯讀介面只聽 `127.0.0.1:8010`，不需要開 Port 
 ## 第一階段隔離驗收
 雙擊 `stage1.cmd`，結果在 `stage1_report.txt`（沒有價格和金鑰）。不需要安裝，也不碰看盤程式。詳見 `REVIEW.md`。
 
+## 第二階段準備（只在副本上演練）
+雙擊 `stage2_prep.cmd`，選 `watch_tx.py`。會備份、檢查掛勾相容性、演練還原，**不會修改看盤程式**。結果在 `stage2_prep_report.txt`。
+
 ## 安裝（收盤後 13:50～14:50 做）
 1. 把 `bridge` 資料夾放進看盤程式資料夾（`元件\x86\bridge\`），`config.example.json` 複製成 `config.json`，repo 的 `題目.md` 也放進來。
 2. 設環境變數 `FUGLE_API_KEY`、`GEMINI_API_KEY`、`ARENA_GITHUB_TOKEN`（只限這個 repo、只開 Contents 讀寫）。不要寫進檔案。

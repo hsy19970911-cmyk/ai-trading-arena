@@ -4,12 +4,34 @@
 雙擊 stage1.cmd 執行，結果存成 stage1_report.txt（沒有價格、金鑰和帳戶資料，可以直接貼給審核）。
 不安裝、不修改、不重開看盤程式；GitHub 只在測試分支的 test/arena-bridge/ 新建檔案。
 """
-import base64, getpass, io, os, platform, re, struct, sys, time, unittest
+import base64, getpass, hashlib, io, os, platform, re, struct, sys, tempfile, time, unittest
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import arena_bridge as ab
+
+MIN_TESTS = 164                    # 少於這個數字＝測試沒有載入完整，不能算通過
+INFO = 'info'                      # 只是說明，不列入判定
+MARK = {True: '通過', False: '未過', None: '未驗', INFO: '－－'}
+LIVE = ('09:05', '13:20')          # 盤中即時性只在這段時間驗
+
+
+def fingerprint():
+    """程式檔的指紋，用來確認電腦上跑的是哪一版。"""
+    h = hashlib.sha256()
+    for f in ('arena_bridge.py', 'arena_settle.py', 'arena_tap.py', 'apply_' + 'tap_patch.py', 'stage1.py'):
+        with open(os.path.join(HERE, f), 'rb') as x:
+            h.update(x.read().replace(b'\r\n', b'\n'))
+    return h.hexdigest()[:12]
+
+
+def verdict(rows):
+    """有未過就是未過；沒有未過但還有沒驗到的，不能說全部通過。"""
+    bad, todo = sum(ok is False for ok, _ in rows), sum(ok is None for ok, _ in rows)
+    if bad:
+        return 1, f'有 {bad} 項未過' + (f'，另有 {todo} 項還沒驗證' if todo else '')
+    return (2, f'沒有未過，但還有 {todo} 項沒驗證，不算全部通過') if todo else (0, '全部通過')
 
 
 def python_ok():
@@ -20,7 +42,11 @@ def python_ok():
 def offline():
     buf = io.StringIO(); t = time.time()
     r = unittest.TextTestRunner(stream=buf).run(unittest.defaultTestLoader.discover(os.path.join(HERE, 'tests')))
-    out = [(r.wasSuccessful(), f'離線測試 {r.testsRun} 項，失敗 {len(r.failures)}，錯誤 {len(r.errors)}，略過 {len(r.skipped)}，{time.time() - t:.0f} 秒')]
+    odd = [why for _, why in r.skipped if 'git' not in why]       # 只接受「沒裝 git」這種略過
+    out = [(r.wasSuccessful() and r.testsRun >= MIN_TESTS and not odd, f'離線測試 {r.testsRun} 項，失敗 {len(r.failures)}，錯誤 {len(r.errors)}，略過 {len(r.skipped)}，{time.time() - t:.0f} 秒')]
+    if r.testsRun < MIN_TESTS:
+        out.append((False, f'應該至少有 {MIN_TESTS} 項，測試沒有載入完整'))
+    out += [(False, f'不該略過：{w}') for w in odd]
     for case, tb in (r.failures + r.errors)[:15]:
         out.append((False, f'{case.id()}：{tb.strip().splitlines()[-1][:200]}'))
     return out
@@ -41,18 +67,55 @@ def github(cfg, sub=None):
     return out
 
 
-def quotes(market, why=()):
-    """只報狀態，不印價格。微台、個股期要第二階段才有，這裡不列入通過與否。"""
+def readable(q, day):
+    """收盤或休市時只能確認「讀得到」：有價格、有 K 線；現股還要沒有缺資料、第一根是 09:00。
+    大台的缺分鐘可能只是看盤程式當時沒開，所以收盤後不看；盤中由 fresh 把關。"""
+    if day is None:
+        return None                                               # 不知道是不是交易日，closed 不能當成通過
+    ok = q['status'] in ('fresh', 'closed') and q['last'] is not None and bool(q['bars_1m'])
+    return ok and (q['kind'] != 'stock' or not q['minutes']['missing'] + q['minutes']['outage'] and q['first_bar'][11:16] == '09:00')
+
+
+def live_rows(shots, codes):
+    """連續幾次快照都要即時，而且行情時間真的有往前走。"""
+    out = []
+    for kind, id_ in codes:
+        qs = [next((q for q in s['quotes'] if (q['kind'], q['id']) == (kind, id_)), None) for s in shots]
+        if None in qs:
+            out.append((False, f'{id_} 沒有報價')); continue
+        st, fresh = [q['status'] for q in qs], all(q['status'] == 'fresh' and q['usable'] for q in qs)
+        move = bool(qs[0]['source_time'] and qs[-1]['source_time']) and qs[-1]['source_time'] > qs[0]['source_time']
+        old = max((q['age_seconds'] for q in qs if q['age_seconds'] is not None), default=None)
+        out.append((fresh and (move or None), f'{id_} 即時性：{len(qs)} 次狀態={"/".join(st)}，最慢落後 {old} 秒，行情時間{"有" if move else "沒有"}前進'))
+    return out
+
+
+def quotes(market, why=(), stocks=None, sleep=time.sleep, gap=35):
+    """只報狀態，不印價格。微台、個股期要第二階段才有，這裡不列入通過與否。stocks=None 表示沒有富果 Key。"""
     s, out = market.build(), []
-    out.append((s['trading_day'] is not None, f'證交所休市日查詢：{ {True: "今天是交易日", False: "今天休市", None: "查不到"}[s["trading_day"]] }' + (f'，原因={why[-1]}' if s['trading_day'] is None and why else '')))
+    day = s['trading_day']
+    out.append((day is not None, f'證交所休市日查詢：{ {True: "今天是交易日", False: "今天休市", None: "查不到"}[day] }' + (f'，原因={why[-1]}' if day is None and why else '')))
     for q in s['quotes']:
         x = f'{q["id"]} 狀態={q["status"]} 行情時間={q["source_time"]} 1分K={len(q["bars_1m"])} 5分K={len(q["bars_5m"])} 第一根={(q["first_bar"] or "-")[11:16]} 時間超前={q["clock_lead_seconds"]}秒'
         x += f' 缺資料分鐘={q["minutes"]["missing"] + q["minutes"]["outage"]}' + (f' 原因={q["error"]}' if q['error'] else '')
-        if q['status'] == 'closed' and s['trading_day'] is None:
-            x += '（休市日查不到，所以先當成非交易時段）'
-        later = q['kind'] in ('micro_future', 'stock_future')
-        out.append((None if later else q['status'] in ('fresh', 'closed') and q['last'] is not None, ('（第二階段才測）' if later else '') + x))
-    out.append((None, '盤中即時性：' + ('現股、大台都是 fresh' if all(q['usable'] for q in s['quotes'] if q['kind'] in ('index_future', 'stock')) else '還沒驗證，要在交易日 09:05～13:20 再跑一次')))
+        if q['kind'] in ('micro_future', 'stock_future'):
+            out.append((INFO, '（第二階段才測）' + x))
+        elif q['kind'] == 'stock' and stocks is None:
+            out.append((None, f'{q["id"]} 沒有富果 Key，略過'))
+        else:
+            ok = readable(q, day) if not q['error'] else False
+            out.append((ok, x + ('（休市日查不到，不能判定）' if ok is None else '')))
+    hm = s['as_of'][11:16]
+    if day is not True or not LIVE[0] <= hm < LIVE[1]:
+        out.append((None, f'盤中即時性：現在不是交易日 {LIVE[0]}～{LIVE[1]}，還沒驗證'))
+        return out
+    shots = [s]
+    for _ in range(2):
+        sleep(gap); shots.append(market.build())
+    codes = [('index_future', 'TX')] + [('stock', c) for c in stocks or ()]
+    out += live_rows(shots, codes)
+    if not stocks:
+        out.append((None, '現股即時性：沒有富果 Key 或沒有設定股票，還沒驗證'))
     return out
 
 
@@ -132,30 +195,40 @@ def main():
     if cfg['github']['branch'] in ('main', 'master'):
         raise SystemExit('設定檔的 branch 是 main，第一階段不能用')
     has_gh, has_fu = ask('ARENA_GITHUB_TOKEN', 'GitHub Token'), ask('FUGLE_API_KEY', '富果 API Key')
-    why = []
+    out = os.path.join(HERE, 'stage1_report.txt')
+    if os.path.exists(out):
+        os.remove(out)                                            # 中途失敗時，不會誤把上一次的報告當成這次的
+    why, compat = [], []
+
+    def log(level, event, **k):
+        (compat if event == 'tls_compat' else why).append(k.get('reason') or k.get('error') or event)
 
     def live():
-        cal = ab.Calendar(os.path.join(cfg['data_dir'], 'holidays.json'), cfg['extra_closed'], log=lambda *a, **k: why.append(k.get('error', '')))
-        return quotes(ab.Market(cfg, cal, lambda *a, **k: None), why)
-    lines = [f'練蠱 Windows 第一階段驗收　{ab.now_tw():%Y-%m-%d %H:%M:%S}（台灣時間）']
-    bad = skip = 0
+        with tempfile.TemporaryDirectory() as tmp:                # 不用今天的快取，一定要真的查一次
+            cal = ab.Calendar(os.path.join(tmp, 'holidays.json'), cfg['extra_closed'], log=log)
+            rows = quotes(ab.Market(cfg, cal, lambda *a, **k: None), why, cfg['stocks'] if has_fu else None)
+        if compat:
+            rows.insert(1, (INFO, f'證交所這次用了憑證相容模式，嚴格驗證的錯誤是：{compat[-1]}'))
+        elif rows[0][0]:
+            rows.insert(1, (INFO, '證交所這次通過嚴格憑證驗證，沒有用相容模式'))
+        return rows
+    lines = [f'練蠱 Windows 第一階段驗收　{ab.now_tw():%Y-%m-%d %H:%M:%S}（台灣時間）　程式指紋 {fingerprint()}']
+    every = []
     for title, fn in (('Python 相容性', python_ok), ('離線測試', offline),
-                      ('GitHub 隔離寫檔 API', (lambda: github(cfg)) if has_gh else None),
-                      ('唯讀行情' + ('' if has_fu else '（沒有富果 Key，現股會未過）'), live)):
-        print(f'執行中：{title}…', flush=True)
+                      ('GitHub 隔離寫檔 API', (lambda: github(cfg)) if has_gh else None), ('唯讀行情', live)):
+        print(f'執行中：{title}…' + ('（交易日盤中要等一分多鐘）' if fn is live else ''), flush=True)
         try:
             rows = fn() if fn else [(None, '沒有 Token，略過')]
-            skip += fn is None
         except Exception as e:
             rows = [(False, f'{type(e).__name__}: {e}')]
-        lines += ['', f'【{title}】'] + [f'{ {True: "通過", False: "未過", None: "－－"}[ok] }　{ab.redact(x)}' for ok, x in rows]
-        bad += sum(ok is False for ok, _ in rows)
-    lines += ['', f'結果：{"有 %d 項未過" % bad if bad else "還有略過的項目" if skip else "全部通過"}']
-    text = re.sub(re.escape(os.path.expanduser('~')), '~', '\n'.join(lines))
-    with open(os.path.join(HERE, 'stage1_report.txt'), 'w', encoding='utf-8-sig') as f:
+        lines += ['', f'【{title}】'] + [f'{MARK[ok]}　{ab.redact(x)}' for ok, x in rows]
+        every += rows
+    code, text = verdict(every)
+    text = re.sub(re.escape(os.path.expanduser('~')), '~', '\n'.join(lines + ['', '結果：' + text]))
+    with open(out, 'w', encoding='utf-8-sig') as f:
         f.write(text + '\n')
     print('\n' + text + '\n\n已存成 stage1_report.txt，請整份複製貼回來。')
-    return 1 if bad or skip else 0
+    return code
 
 
 if __name__ == '__main__':
