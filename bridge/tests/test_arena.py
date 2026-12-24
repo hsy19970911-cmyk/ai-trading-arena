@@ -379,6 +379,10 @@ class Settle(unittest.TestCase):
         for bad in ('看好就買', '09:15 後站穩 101', '回測 100-102 區間，且 5 分 K 收盤>=101'):
             with self.assertRaises(st.Manual): self.order('現股當沖', 進場條件=bad)
 
+    def test_mini_not_replaced_by_standard(self):
+        self.assertEqual(self.order('個股期')['size'], 2000)
+        with self.assertRaises(st.Manual): self.order('個股期', 規格='小型')
+
     def test_deterministic(self):
         f = lambda: self.run1([self.order('現股當沖', 進場條件='09:15 後 5 分 K 收在 99.5 以上', 停損='98')], {50: (100, 106, 100, 106)})
         self.assertEqual(f(), f())

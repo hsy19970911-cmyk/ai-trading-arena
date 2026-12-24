@@ -9,7 +9,7 @@ from datetime import datetime
 
 import arena_bridge as ab
 
-SF_SIZE = {'一般': 2000, '小型': 100}
+SF_SIZE = {'一般': 2000}
 
 
 class Manual(Exception):
@@ -60,7 +60,9 @@ def parse_order(sec, it):
     o['code'] = 'TMF' if micro else code[0]
     if sec == '個股期':
         spec = it.get('規格') or ''
-        o['size'] = SF_SIZE['小型' if '小型' in spec else '一般']
+        if '小型' in spec:
+            raise Manual('小型股期還沒有自己的報價來源，不用一般股期代替')
+        o['size'] = SF_SIZE['一般']
     else:
         o['size'] = 10 if micro else 1000
 
