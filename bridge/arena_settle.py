@@ -2,10 +2,11 @@
 """盤後結算草稿：同樣的作業和 K 線，每次算出同樣的結果。
 
 只認得寫法明確的條件；看不懂的整筆標「人工判定」，不猜、不計入損益。
-結果只存本機 arena_data\\日期\\settle.json、settle.md，不會寫進 GitHub，也不改任何歷史成績。
+結果只存本機 arena_data\\模式\\日期\\settle.json、settle.md，不會寫進 GitHub，也不改任何歷史成績。
+主辦人執行 confirm-settle 後，餘額和資格才會寫進 ledger.json，延續到下一個交易日。
 """
 import base64, json, os, re, urllib.parse
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
 import arena_bridge as ab
 
@@ -61,7 +62,9 @@ def parse_order(sec, it):
     if sec == '個股期':
         spec = it.get('規格') or ''
         if '小型' in spec:
-            raise Manual('小型股期還沒有自己的報價來源，不用一般股期代替')
+            raise Manual('小型股期（100 股）還沒有自己的報價來源，不用一般股期（2,000 股）代替')
+        if spec and not spec.startswith('一般'):
+            raise Manual(f'規格看不懂：{spec[:10]}')
         o['size'] = SF_SIZE['一般']
     else:
         o['size'] = 10 if micro else 1000
@@ -157,9 +160,10 @@ def hit(c, sg, v, strict):
     return (c > v if strict else c >= v) if sg > 0 else (c < v if strict else c <= v)
 
 
-def simulate(orders, bars, opt, balances):
-    """orders：parse_order 的結果，另含 ver、start、end（分鐘）。bars：{(sec, code): [[t,o,h,l,c,v]]}。"""
-    data, trades, notes = {}, [], []
+def simulate(orders, bars, opt, balances, closes=None):
+    """orders：parse_order 的結果，另含 ver、start、end（分鐘，可帶小數＝精確到秒）。bars：{(sec, code): [[t,o,h,l,c,v]]}。
+    closes：{(sec, code): 確認過的收盤價}。review 不是空的＝有無法可靠判斷的地方，這份結果不能當成績。"""
+    data, trades, notes, review = {}, [], [], []
     for k, rows in bars.items():
         rows = sorted(r for r in rows if 525 <= minute_of(r[0]) <= 825)
         if not rows:
@@ -170,18 +174,21 @@ def simulate(orders, bars, opt, balances):
         m5 = {minute_of(r[0]) + 5: r for r in ab.bars5(rows, ses[1] + 1, {t: 'trade' for t in range(int(ses[0]), int(ses[1]), 60)})}
         s0 = 540 if k[0] == '現股當沖' else 525
         first = [m1[m] for m in range(s0, s0 + 15) if m in m1]
-        data[k] = dict(m1=m1, m5=m5, open=rows[0][1], close=rows[-1][4],
+        data[k] = dict(m1=m1, m5=m5, open=rows[0][1],
+                       close=(closes or {}).get(k, rows[-1][4] if closes is None and minute_of(rows[-1][0]) >= (809 if s0 == 540 else 819) else None),
                        hi=max(r[2] for r in first) if first else None, lo=min(r[3] for r in first) if first else None)
     acc = {a: dict(start=balances[a], cash=balances[a], halt=False, peak_bad='') for a in ('stock', 'future')}
     pos, fired, stops, rounds = [], set(), 0, 0
     A = lambda o: 'stock' if o['sec'] == '現股當沖' else 'future'
 
-    def price(p, m):
+    def mark(p, m):
+        """還沒平倉的部位目前值多少：進場後最近一筆成交價；進場後還沒人成交，就是進場那一筆。只用來看風控，不當平倉價。"""
         d = data[p['o']['sec'], p['o']['code']]['m1']
-        for x in range(m, m - 30, -1):
-            if x in d:
-                return d[x][4]
-        return p['entry']
+        return next((d[x][4] for x in range(m, p['m'] - 1, -1) if x in d), p['entry'])
+
+    def drop(p, m, why):
+        """平倉價不明：不拿別的價格代替，這筆不算，整份標成要人工判定。"""
+        pos.remove(p); review.append(f'{p["o"]["code"]} {m // 60:02}:{m % 60:02} {why}，平倉價要人工判定')
 
     def close(p, px, m, why):
         nonlocal stops, rounds
@@ -198,38 +205,69 @@ def simulate(orders, bars, opt, balances):
 
     def margin(o, px):
         r = opt['margin'].get('TMF') if o['code'] == 'TMF' else opt['margin'].get('stock_future_rate')
-        return None if r is None else r if o['code'] == 'TMF' else px * o['size'] * r
+        if o['code'] != 'TMF':
+            r = (opt['margin'].get('stock_future_rates') or {}).get(o['code'], r)
+        return None if not r else r if o['code'] == 'TMF' else px * o['size'] * r
+
+    def leave(p, d, m):
+        """這一分鐘會不會停損或停利：回傳 (價格, 原因) 或 None。同一分鐘都碰到，先算停損。"""
+        o, b, e = p['o'], d['m1'].get(m), m + 1
+        if not b or not (o['code'] == 'TMF' or m < 805):
+            return None
+        sd = o['side']
+        if p['stop'] is not None and (b[3] <= p['stop'] if sd > 0 else b[2] >= p['stop']):
+            return (min(b[1], p['stop']) if sd > 0 else max(b[1], p['stop'])), '停損'
+        if b[2] >= p['target'] if sd > 0 else b[3] <= p['target']:
+            return (max(b[1], p['target']) if sd > 0 else min(b[1], p['target'])), '停利'
+        if o['close_stop'] and e % 5 == 0 and e in d['m5'] and hit(d['m5'][e][4], *o['close_stop']):
+            return d['m5'][e][4], '停損'
+        return None
+
+    def risk(a, eq, e, sure):
+        """權益碰到門檻就停止開新倉。sure=False：最壞情況碰得到，但一分鐘 K 線看不出是不是真的同時發生。"""
+        c = acc[a]; s = c['start']
+        lim = s * .9 if a == 'stock' else 100000 if s >= 100000 else 60000 if s >= 60000 else 30000
+        broke, out = (eq <= lim if a == 'stock' else eq < lim), a == 'future' and eq < 30000
+        if (broke and not c['halt']) or (out and not c.get('out')):
+            t = f'{e // 60:02}:{e % 60:02} {"現股" if a == "stock" else "期貨"}帳戶'
+            c['halt'] = True; c['out'] = c.get('out') or out
+            (notes if sure else review).append(t + ('觸發風控，停止開新倉' if sure else '可能碰到風控門檻，1 分 K 無法確認，要人工判定') + ('（出局）' if out else ''))
 
     for m in range(525, 825):                                  # m：這根 1 分 K 的開始分鐘
         e = m + 1
-        for p in list(pos):
-            o = p['o']; micro = o['code'] == 'TMF'; d = data[o['sec'], o['code']]
-            b = d['m1'].get(m)
-            if b and (micro or m < 805):
-                sd = o['side']
-                stopped = p['stop'] is not None and (b[3] <= p['stop'] if sd > 0 else b[2] >= p['stop'])
-                won = b[2] >= p['target'] if sd > 0 else b[3] <= p['target']
-                if stopped:                                    # 同一根同時碰到，先算停損
-                    close(p, min(b[1], p['stop']) if sd > 0 else max(b[1], p['stop']), e, '停損'); continue
-                if won:
-                    close(p, max(b[1], p['target']) if sd > 0 else min(b[1], p['target']), e, '停利'); continue
-                if o['close_stop'] and e % 5 == 0 and e in d['m5'] and hit(d['m5'][e][4], *o['close_stop']):
-                    close(p, d['m5'][e][4], e, '停損'); continue
-            if micro and e >= min(810, o['exit_at'] or 810):
-                close(p, price(p, m), e, '時間出場')
+        # 先看這一分鐘最差的價格有沒有碰到風控，再處理出場
         for a, c in acc.items():
-            eq = c['cash'] + sum((price(p, m) - p['entry']) * p['o']['side'] * p['o']['size'] for p in pos if A(p['o']) == a)
-            lim = c['start'] * .9 if a == 'stock' else 100000 if c['start'] >= 100000 else 60000 if c['start'] >= 60000 else 30000
-            if a == 'future' and eq < 30000:
-                c['out'] = True
-            if not c['halt'] and eq <= lim if a == 'stock' else not c['halt'] and eq < lim:
-                c['halt'] = True; notes.append(f'{e // 60:02}:{e % 60:02} {"現股" if a == "stock" else "期貨"}帳戶觸發風控，停止開新倉')
+            ps = [p for p in pos if A(p['o']) == a]
+            if not ps:
+                continue
+            worst, sure = c['cash'], len(ps) == 1
+            for p in ps:
+                d, sd = data[p['o']['sec'], p['o']['code']], p['o']['side']
+                b, x = d['m1'].get(m), leave(p, d, m)
+                px = mark(p, m) if not b else x[0] if x and x[1] == '停損' and p['stop'] is not None else b[3] if sd > 0 else b[2]
+                if x and x[1] == '停利':
+                    sure = False                                  # 先碰到停利還是先碰到低點，看不出來
+                worst += (px - p['entry']) * sd * p['o']['size']
+            risk(a, worst, e, sure)
+        for p in list(pos):
+            o = p['o']; d = data[o['sec'], o['code']]; x = leave(p, d, m)
+            if x:
+                close(p, x[0], e, x[1])
+            elif o['code'] == 'TMF' and e >= min(810, o['exit_at'] or 810):
+                if m in d['m1']:
+                    close(p, d['m1'][m][4], e, '時間出場')
+                else:
+                    drop(p, e, '時間出場那一分鐘沒有成交')
+        for a, c in acc.items():
+            risk(a, c['cash'] + sum((mark(p, m) - p['entry']) * p['o']['side'] * p['o']['size'] for p in pos if A(p['o']) == a), e, True)
         if e % 5:
             continue
         for o in orders:
             k = (o['sec'], o['code'], o['side']); micro = o['code'] == 'TMF'; d = data.get(k[:2])
-            if o.get('dead') or not d or e not in d['m5'] or not (o['start'] <= e < o['end']):
+            if o.get('dead') or not d or e not in d['m5'] or e > o['end']:
                 continue
+            if max(x for x in range(e - 5, e) if x in d['m1']) < o['start']:
+                continue                                          # 決定收盤價的那一分鐘在交卷以前就開始了：不能用來觸發
             if any(hit(d['m5'][e][4], *c) for c in o['cancels']):
                 o['dead'] = '失效'; continue
             if e - 5 < o['after'] or e > o['before'] or acc[A(o)]['halt'] or e >= (810 if micro else 805):
@@ -252,6 +290,7 @@ def simulate(orders, bars, opt, balances):
             if opt['fill'] == 'next_open':
                 nb = d['m1'].get(e)
                 if not nb:
+                    o['dead'] = '進場價不明'; review.append(f'{o["code"]} {e // 60:02}:{e % 60:02} 觸發後下一分鐘沒有成交，進場價要人工判定')
                     continue
                 px = nb[1]
             sd, stop = o['side'], o['stop']
@@ -262,7 +301,7 @@ def simulate(orders, bars, opt, balances):
             target = o['t2'] if opt['target'] == 'T2' else o['t1']
             if (target - px) * sd <= 0 or (stop is not None and (px - stop) * sd <= 0):
                 if not o.get('odd'):
-                    o['odd'] = True; notes.append(f'{o["code"]} {e // 60:02}:{e % 60:02} 觸發時已越過停損或目標，沒有進場，請人工確認')
+                    o['odd'] = True; review.append(f'{o["code"]} {e // 60:02}:{e % 60:02} 觸發時已越過停損或目標，沒有進場，請人工確認')
                 continue
             if A(o) == 'stock':
                 if px * 1000 + sum(p['entry'] * 1000 for p in pos if A(p['o']) == 'stock') > 100000:
@@ -270,8 +309,9 @@ def simulate(orders, bars, opt, balances):
             else:
                 need = [margin(o, px)] + [margin(p['o'], p['entry']) for p in pos if A(p['o']) == 'future']
                 if None in need:
-                    notes.append(f'{o["code"]} 沒有設定當日原始保證金，沒檢查 14 萬上限')
-                elif sum(need) > 140000:
+                    o['dead'] = '保證金未知'; review.append(f'{o["code"]} {e // 60:02}:{e % 60:02} 觸發，但當日原始保證金未知，不模擬成交')
+                    continue
+                if sum(need) > 140000:
                     notes.append(f'{o["code"]} 觸發但超過期貨保證金上限，不成交')
                     if not micro: o['dead'] = '超過保證金上限'
                     continue
@@ -279,44 +319,65 @@ def simulate(orders, bars, opt, balances):
             pos.append(dict(o=o, entry=px, m=e, stop=stop, target=target))
     for p in list(pos):
         d = data[p['o']['sec'], p['o']['code']]
-        close(p, d['close'], max(d['m1']) + 1, '收盤價結算')
+        if d['close'] is None:
+            drop(p, 805, '沒有確認過的收盤價')
+        else:
+            close(p, d['close'], max(d['m1']) + 1, '收盤價結算')
+    for a in acc:
+        risk(a, acc[a]['cash'], 825, True)
     for o in orders:
         if (o['sec'], o['code']) not in data:
             notes.append(f'{o["sec"]} {o["code"]} 沒有 K 線，無法結算')
-    return dict(trades=trades, notes=list(dict.fromkeys(notes)),
+    return dict(trades=trades, notes=list(dict.fromkeys(notes)), review=list(dict.fromkeys(review)),
                 accounts={a: dict(start=c['start'], net=c['cash'] - c['start'], end=c['cash'], halted=c['halt'], out=bool(c.get('out')))
                           for a, c in acc.items()})
 
 
 # ---------------- 取作業、取 K 線 ----------------
 def history(repo, branch, path, day, fetch=ab.http_json, token=''):
-    """從 git 紀錄取當天 09:30 以前的每一版（只讀）：[(提交時間, 內容)]。"""
+    """從 git 紀錄取當天的每一版（只讀）：[(提交時間, 內容)]。準不準時由 pick_versions 判斷。"""
     h = {'Authorization': 'Bearer ' + token} if token else {}
     base, q, out = f'https://api.github.com/repos/{repo}/', urllib.parse.quote, []
     for c in reversed(fetch(f'{base}commits?path={q(path, safe="")}&sha={q(branch, safe="")}&per_page=50', h)):
         t = datetime.fromisoformat(c['commit']['committer']['date'].replace('Z', '+00:00')).astimezone(ab.TW)
-        if t.date() == day and t.strftime('%H:%M:%S') <= ab.V2_END + ':59':
+        if t.date() == day:
             out.append((t, base64.b64decode(fetch(f'{base}contents/{q(path)}?ref={c["sha"]}', h)['content']).decode('utf-8')))
     return out
 
 
 def pick_versions(hist):
-    """第一版：08:30 前的最後一次；沒有就用遲交的第一次。第二版：標明第二版的最後一次。
-    自動交卷兩版是兩個檔案；手動交的仍可能照舊寫在同一個檔案，所以看標頭和時間，不看檔名。"""
+    """第一版：08:30:00 以前的最後一次。第二版：09:30:00 以前、標明第二版的最後一次。
+    自動交卷兩版是兩個檔案；手動交的仍可能照舊寫在同一個檔案，所以看標頭和時間，不看檔名。
+    第一版沒有準時的，先拿第一次遲交的來算草稿，late() 會標成要主辦人決定。"""
     hist = sorted(hist, key=lambda x: x[0])
-    two = [x for x in hist if '二' in (ab.head(x[1], '版本') or '')]
-    one = [x for x in hist if x not in two and (not two or x[0] < two[-1][0])]
-    early = [x for x in one if x[0].strftime('%H:%M') <= ab.V1_END]
+    v2 = lambda x: '二' in (ab.head(x[1], '版本') or '')
+    two = [x for x in hist if v2(x) and x[0].strftime('%H:%M:%S') <= ab.V2_END + ':00']
+    one = [x for x in hist if not v2(x) and x[0].strftime('%H:%M:%S') <= ab.V2_END + ':00' and (not two or x[0] < two[-1][0])]
+    early = [x for x in one if x[0].strftime('%H:%M:%S') <= ab.V1_END + ':00']
     return (early[-1] if early else one[0] if one else None), (two[-1] if two else None)
+
+
+def late(hist, v1, v2):
+    """時間不合規定、不能自己決定算不算的情況。"""
+    out, f = [], lambda x: x[0].strftime('%H:%M:%S')
+    if v1 and f(v1) > ab.V1_END + ':00':
+        out.append(f'第一版 {f(v1)} 才交，超過 08:30:00，算不算由主辦人決定')
+    if v2 and f(v2) < '09:15:00':
+        out.append(f'第二版 {f(v2)} 就交了，早於 09:15:00，算不算由主辦人決定')
+    x = [x for x in hist if f(x) > ab.V2_END + ':00']
+    if x:
+        out.append(f'09:30:00 以後又有 {len(x)} 次提交（最早 {f(min(x))}），沒有採用，由主辦人決定')
+    return out
 
 
 def orders_from(v1, v2):
     out, manual = [], []
-    cut = v2[0].hour * 60 + v2[0].minute if v2 else 24 * 60
+    sec_ = lambda x: x.hour * 60 + x.minute + x.second / 60        # 精確到秒
+    cut = sec_(v2[0]) if v2 else 24 * 60
     for ver, v in ((1, v1), (2, v2)):
         if not v:
             continue
-        start = v[0].hour * 60 + v[0].minute
+        start = sec_(v[0])
         items = ab.parse_plan(v[1])
         for sec in ab.SECTIONS:
             for i, it in enumerate(items[sec], 1):
@@ -330,81 +391,166 @@ def orders_from(v1, v2):
     return out, manual
 
 
-def completeness(raw, day):
-    """整盤每一分鐘都要是「有成交」或「確認沒成交」；回傳不完整的原因，完整回 None。"""
+def completeness(raw, day, daily=None):
+    """這個商品自己的整盤資料要完整，收盤也要有自己的證據。回傳 (不完整的原因, 收盤價)；完整時原因是 None。
+    daily：期交所當天日報（ab.daily_rows 的結果）；個股期一定要有，而且開高低收量都要相同。"""
     if raw['error']:
-        return raw['error']
+        return raw['error'], None
+    t0 = datetime(day.year, day.month, day.day, tzinfo=ab.TW).timestamp()
     rows = [b for b in raw['m1'] if datetime.fromtimestamp(b[0], ab.TW).date() == day]
     if not rows:
-        return '當天沒有 K 線'
-    # 微台 13:30 前一定平倉；個股期 13:40 起是收盤集合競價，另外檢查有沒有收到收盤
-    a, b = {'stock': (540, 810), 'micro_future': (525, 810)}.get(raw['kind'], (525, 820))
-    t0 = datetime(day.year, day.month, day.day, tzinfo=ab.TW).timestamp()
-    if raw['kind'] == 'stock_future' and (raw.get('feed_ts') or 0) < t0 + 825 * 60:
-        return '沒有收到 13:45 收盤'
+        return '當天沒有 K 線', None
+    if ab.bad_bars(rows, t0 + 86400):
+        return ab.bad_bars(rows, t0 + 86400), None
+    # 現股 13:25 起是收盤集合競價、個股期 13:25 後只用收盤價，這兩段改用收盤證據確認；微台 13:30 前一定平倉
+    a, b = {'stock': (540, 805), 'micro_future': (525, 810)}.get(raw['kind'], (525, 805))
     s = list(ab.minute_states(rows, raw.get('cover'), t0 + a * 60, t0 + b * 60).values())
     out, miss = s.count('outage'), s.count('missing')
-    return f'行情中斷 {out} 分鐘、缺資料 {miss} 分鐘' if out or miss else None
+    if out or miss:
+        return f'行情中斷 {out} 分鐘、缺資料 {miss} 分鐘', None
+    if raw['kind'] == 'stock':
+        if not raw.get('closed') and (raw.get('source_ts') or 0) < t0 + 810 * 60:
+            return '沒有收到這檔股票 13:30 的收盤', None
+        return None, raw['last']
+    if raw['kind'] == 'stock_future':
+        o = ((daily or {}).get((raw.get('product'), raw.get('contract_month'))) or {}).get('一般')
+        if not o:
+            return WAIT_DAILY, None
+        diff = [k for k in ab.OHLC + ('volume',) if o.get(k) is None or raw.get(k) != o[k]]
+        return (f'和期交所日報不同（{"、".join(diff)}），收盤不能確認', None) if diff else (None, o['last'])
+    return None, None
+
+
+WAIT_DAILY = '期交所當天日報還沒有這個合約，收盤不能確認'
+
+
+def carry(cfg, cal, day):
+    """各家今天的起始餘額和資格：上一個交易日確認過的結算；第一天用主辦人填的 opening。回傳 (資料, 原因)。"""
+    led = ab.load_json(os.path.join(cfg['data_dir'], 'ledger.json'), {})
+    op = cfg['settle'].get('opening') or {}
+    if op.get('day') == str(day):
+        src, name = op.get('ais') or {}, '設定檔 opening'
+    else:
+        d = day - timedelta(days=1)
+        while cal.is_trading_day(d) is False and (day - d).days < 20:
+            d -= timedelta(days=1)
+        if cal.is_trading_day(d) is not True:
+            return {}, '休市日查不到，無法確認上一個交易日'
+        src, name = led.get(str(d)) or {}, f'{d} 的確認結算'
+    miss = [a for a in cfg['ais'] if not all(isinstance((src.get(a) or {}).get(k), (int, float)) for k in ('stock', 'future'))]
+    return {a: src[a] for a in cfg['ais'] if a not in miss}, f'{name}缺少餘額：{"、".join(miss)}' if miss else None
+
+
+def confirm(cfg, day):
+    """主辦人確認後才寫進 ledger。已經確認過的日子不能再改。"""
+    p = os.path.join(cfg['data_dir'], 'ledger.json')
+    o, led = ab.load_json(os.path.join(cfg['data_dir'], str(day), 'settle.json'), None), ab.load_json(p, {})
+    if not o or o.get('ready') is not True:
+        raise ab.ArenaError('這一天沒有完整的結算草稿，不能確認')
+    if str(day) in led:
+        raise ab.ArenaError('這一天已經確認過，不能更改')
+    led[str(day)] = {a: dict(stock=r['accounts']['stock']['end'], future=r['accounts']['future']['end'], out=r['out']) for a, r in o['result'].items()}
+    ab.save_json(p, led)
+    return f'{day} 已確認，餘額會延續到下一個交易日'
+
+
+def fetch_bars(runner, day, need, folder):
+    """回傳 (完整的 {商品: {m1, close}}, 不完整的 {商品: 原因})。確認完整的存下來就固定，重算結果才會一樣。"""
+    path, held_path = os.path.join(folder, 'bars.json'), os.path.join(folder, 'futures_raw.json')
+    saved, now, mk, cfg = ab.load_json(path, {}), runner.clock(), runner.market, runner.cfg
+    todo, lack = [k for k in need if '|'.join(k) not in saved], {}
+    if not todo:
+        return saved, {}
+    if day != now.date():
+        return saved, {k: '當天沒有存下完整資料，不能事後補算' for k in todo}
+    raws = {('現股當沖', r['id']): r for r in mk.stocks([c for s, c in todo if s == '現股當沖'])}
+    fut = [k for k in todo if k[0] != '現股當沖']
+    held = ab.load_json(held_path, {})                         # 期貨 15:00 起是夜盤，要在那之前把日盤留下來
+    if fut and now.strftime('%H:%M') < '14:55':
+        got = mk.futures([c for s, c in fut if s == '個股期'])
+        for k, r in zip([('台指期規則', 'TMF')] + [k for k in fut if k[0] == '個股期'], got):
+            if k in fut and not r['error']:
+                held['|'.join(k)] = r
+            elif k in fut and '|'.join(k) not in held:
+                raws[k] = r
+        ab.save_json(held_path, held)
+    raws.update({k: held['|'.join(k)] for k in fut if '|'.join(k) in held})
+    daily = None
+    if any(s == '個股期' for s, _ in fut):
+        try:
+            daily = mk.daily(day)
+        except Exception as e:
+            runner.log('warn', 'taifex_daily_failed', error=ab.redact(e)[:160])
+    for k in todo:
+        why, px = completeness(raws[k], day, daily) if k in raws else ('15:00 以前沒有留下日盤資料', None)
+        if why:
+            lack[k] = why
+        else:
+            saved['|'.join(k)] = dict(m1=[b for b in raws[k]['m1'] if datetime.fromtimestamp(b[0], ab.TW).date() == day], close=px)
+    ab.save_json(path, saved)
+    return saved, lack
 
 
 def run_day(runner, day):
-    cfg, mk = runner.cfg, runner.market
-    today = runner.clock().date()
-    if day > today or (day == today and runner.clock().strftime('%H:%M') < ab.SETTLE_AT):
+    cfg, opt = runner.cfg, runner.cfg['settle']
+    now = runner.clock()
+    if day > now.date() or (day == now.date() and now.strftime('%H:%M') < ab.SETTLE_AT):
         raise ab.ArenaError('還沒收盤，不能讀四家作業')
+    if str(day) in ab.load_json(os.path.join(cfg['data_dir'], 'ledger.json'), {}):
+        raise ab.ArenaError('這一天已經確認過，不重算')
     g, tok = cfg['github'], os.environ.get('ARENA_GITHUB_TOKEN', '')
     allp = {}
     for ai in cfg['ais']:
         paths = [f'{day}/{ai}.md', f'{day}/{ai}_v2.md'] if g.get('mode') == 'live' else [f'test/arena-bridge/{day}/{ai}_v{v}.md' for v in (1, 2)]
-        v1, v2 = pick_versions([x for p in paths for x in history(g['repo'], g['branch'], p, day, token=tok)])
-        allp[ai] = orders_from(v1, v2) + (bool(v1), bool(v2))
+        hist = [x for p in paths for x in history(g['repo'], g['branch'], p, day, token=tok)]
+        v1, v2 = pick_versions(hist)
+        allp[ai] = dict(v1=v1, v2=v2, late=late(hist, v1, v2), orders=orders_from(v1, v2), only=orders_from(v1, None))
     folder = os.path.join(cfg['data_dir'], str(day))
-    bar_file = os.path.join(folder, 'bars.json')
-    saved = ab.load_json(bar_file, {})                          # 確認完整的 K 線存下來就固定，重算結果才會一樣
-    need = sorted({(o['sec'], o['code']) for v in allp.values() for o in v[0]})
-    todo, lack = [k for k in need if '|'.join(k) not in saved], {}
-    if todo and day != today:
-        lack = {k: '當天沒有存下完整 K 線，不能事後補算' for k in todo}
-    elif todo:
-        raws = {('現股當沖', r['id']): r for r in mk.stocks([c for s, c in todo if s == '現股當沖'])}
-        fut = mk.futures([c for s, c in todo if s == '個股期'])
-        raws['台指期規則', 'TMF'] = fut[0]
-        raws.update({('個股期', r['underlying']): r for r in fut[1:]})
-        for k in todo:
-            why = completeness(raws[k], day)
-            if why:
-                lack[k] = why
-            else:
-                saved['|'.join(k)] = [b for b in raws[k]['m1'] if datetime.fromtimestamp(b[0], ab.TW).date() == day]
-        ab.save_json(bar_file, saved)
-    bars = {k: saved['|'.join(k)] for k in need if '|'.join(k) in saved}
+    need = sorted({(o['sec'], o['code']) for v in allp.values() for o in v['orders'][0] + v['only'][0]})
+    saved, lack = fetch_bars(runner, day, need, folder)
+    bars = {k: saved['|'.join(k)]['m1'] for k in need if '|'.join(k) in saved}
+    closes = {k: saved['|'.join(k)]['close'] for k in bars}
+    start, no_start = carry(cfg, runner.cal, day)
+    common = [no_start] if no_start else []
+    if opt.get('rules_confirmed') is not True:
+        common.append('進場價和停利規則還沒經主辦人確認（rules_confirmed）')
+    margin = opt['margin'] if opt['margin'].get('day') == str(day) else {}      # 不是當天的保證金一律當成未知
     res = {}
-    for ai, (orders, manual, h1, h2) in allp.items():
-        why = [f'{s} {c}：{lack[s, c]}' for s, c in sorted({(o['sec'], o['code']) for o in orders} & set(lack))]
-        why += [f'{len(manual)} 筆單要人工判定'] if manual else []
-        why += [] if h1 or h2 else ['沒有作業']
-        mg = cfg['settle']['margin']
-        if any(o['sec'] == '台指期規則' and mg.get('TMF') is None or o['sec'] == '個股期' and mg.get('stock_future_rate') is None for o in orders):
-            why.append('沒有設定當日原始保證金')
-        usable = [o for o in orders if (o['sec'], o['code']) not in lack]
-        sim = simulate(usable, bars, cfg['settle'], cfg['settle']['balances'])
-        why += [n for n in sim['notes'] if '人工確認' in n]
-        res[ai] = dict(sim, manual=manual, has_v1=h1, has_v2=h2, ready=not why, not_ready=why)
+    for ai, v in allp.items():
+        s = start.get(ai) or dict(opt['balances'], out=False)
+        out = s.get('out') is True
+
+        def play(pair):
+            orders, manual = pair
+            use = [] if out else [dict(o) for o in orders if (o['sec'], o['code']) not in lack]
+            sim = simulate(use, bars, dict(opt, margin=margin), {k: s[k] for k in ('stock', 'future')}, closes)
+            why = [] if out else [f'{a} {c}：{lack[a, c]}' for a, c in sorted({(o['sec'], o['code']) for o in orders} & set(lack))]
+            why += [f'{len(manual)} 筆單要人工判定'] if manual and not out else []
+            return sim, why + sim['review']
+        sim, why = play(v['orders'])
+        one, why1 = play(v['only'])
+        why = common + v['late'] + why + ([] if v['v1'] or v['v2'] or out else ['沒有作業'])
+        gone = out or sim['accounts']['future']['out']
+        res[ai] = dict(sim, manual=v['orders'][1], has_v1=bool(v['v1']), has_v2=bool(v['v2']), ready=not why, not_ready=why, out=gone,
+                       v1_only=dict(trades=one['trades'], accounts=None if common + why1 or not v['v1'] else one['accounts'],
+                                    not_ready=common + why1 + ([] if v['v1'] else ['沒有第一版'])))
+        if out:
+            res[ai]['notes'] = ['已出局，當天不交易'] + res[ai]['notes']
         if why:                                                 # 不完整就不給帳戶結果，避免被當成正式成績
             res[ai]['accounts'] = None
     ready = all(r['ready'] for r in res.values())
-    out = dict(day=str(day), ready=ready, status='草稿，等主辦人確認' if ready else '資料不完整，不能結算',
-               options={k: cfg['settle'][k] for k in ('fill', 'target')}, result=res)
-    ab.save_json(os.path.join(folder, 'settle.json'), out)
+    o = dict(day=str(day), mode=g.get('mode'), ready=ready, status='草稿，等主辦人確認' if ready else '資料不完整，不能結算',
+             options={k: opt.get(k) for k in ('fill', 'target', 'rules_confirmed')}, result=res)
+    ab.save_json(os.path.join(folder, 'settle.json'), o)
     with open(os.path.join(folder, 'settle.md'), 'w', encoding='utf-8') as f:
-        f.write(report(out))
+        f.write(report(o))
     runner.log('info' if ready else 'warn', 'settled', day=str(day), ready=ready, reasons={a: r['not_ready'] for a, r in res.items() if not r['ready']})
-    return dict(ready=ready, file='settle.md')
+    return dict(ready=ready, waiting=WAIT_DAILY in lack.values(), file='settle.md')
 
 
 def report(o):
     L = [f'# {o["day"]} 結算（{o["status"]}）', '',
-         f'進場價用 {o["options"]["fill"]}、停利用 {o["options"]["target"]}；帳戶用設定檔的起始餘額。']
+         f'進場價用 {o["options"]["fill"]}、停利用 {o["options"]["target"]}{"" if o["options"]["rules_confirmed"] else "（待主辦人確認）"}。']
     for ai, r in o['result'].items():
         L += ['', f'## {ab.AIS[ai]}']
         if r['ready']:
@@ -417,4 +563,6 @@ def report(o):
                   for t in r['trades']] + ['']
         L += [f'- 人工判定：第{m["version"]}版 {m["section"]} 第 {m["no"]} 筆 {m["code"]}：{m["reason"]}' for m in r['manual']]
         L += [f'- {n}' for n in r['notes']]
+        a = r['v1_only']['accounts']
+        L += ['', '只照第一版（對照用，不影響排名）：' + (f'現股 {a["stock"]["net"]:+,}　期貨 {a["future"]["net"]:+,}' if a else '不能結算：' + '；'.join(r['v1_only']['not_ready']))]
     return '\n'.join(L) + '\n'

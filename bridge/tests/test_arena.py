@@ -30,8 +30,9 @@ def raw(kind='stock', src=None, **k):
 
 
 def entry(code='TM01', **k):
-    return dict(code=code, name='微台01', kind='micro_future', product='TMF', month='202701', last_trading_day='2027-01-20',
-                approved=True, evidence={'date': 'x'}) | k
+    return dict(code=code, name='微台01', kind='micro_future', product='TMF', month='202701', last_trading_day='2027-01-20', approved=True) | k | dict(
+        evidence=k.get('evidence', dict(date='20261225', product=k.get('product', 'TMF'), month=k.get('month', '202701'))),
+        official=k.get('official', dict(month=k.get('month', '202701'), last_trading_day=k.get('last_trading_day', '2027-01-20'))))
 
 
 class Stocks:
@@ -81,12 +82,13 @@ class Base(unittest.TestCase):
         p = lambda n: os.path.join(self.tmp, n)
         with open(p('題目.md'), 'w', encoding='utf-8') as f: f.write('RULES')
         ab.save_json(p('sf_list.json'), {'codes': {'2303': {'fc': 'CC'}, '2408': {'fc': 'CY'}}})
-        self.cfg = dict(port=0, watch_url='http://127.0.0.1:8000', feed_dir=p('feed'), sf_list=p('sf_list.json'), rules_file=p('題目.md'),
+        self.cfg = dict(allow_ai_market_data=True, port=0, watch_url='http://127.0.0.1:8000', feed_dir=p('feed'), sf_list=p('sf_list.json'), rules_file=p('題目.md'),
                         data_dir=p('data'), inbox_dir=p('inbox'), stocks=['2303'], futures=['2303'],
                         github=dict(repo='o/r', branch='b', mode='test'),
                         ais={'gemini': dict(mode='api', model='m'), 'gpt': dict(mode='inbox', model='m'),
                              'claude': dict(mode='inbox', model='m'), 'muse': dict(mode='inbox', model='m')},
-                        settle=dict(fill='close', target='T1', margin=dict(TMF=None, stock_future_rate=None), balances=dict(stock=100000, future=140000)))
+                        settle=dict(fill='close', target='T1', rules_confirmed=True, margin=dict(day=str(DAY), TMF=None),
+                                    opening=dict(day=str(DAY), ais={a: dict(stock=100000, future=140000, out=False) for a in ab.AIS}), balances=dict(stock=100000, future=140000)))
 
 
 class Quotes(Base):
@@ -134,7 +136,7 @@ class Quotes(Base):
         ab.save_json(os.path.join(self.cfg['feed_dir'], 'quotes.json'), dict(written_at=time.time(), feed_at=time.time(), quotes=qs))
         tap_ = ab.CapitalTap(self.cfg['feed_dir']); tap_.white.save(list(white)); return tap_
 
-    def micro(self, t): return t.future(t.load(), 'micro_future', DAY)
+    def micro(self, t): return t.future(t.load(), 'micro_future', DAY, None, Cal())
 
     def test_micro_whitelist(self):
         self.assertEqual(self.micro(self.feed([entry()], volume=55))['last'], 38010.0)
@@ -150,9 +152,9 @@ class Quotes(Base):
         r = self.micro(self.feed([entry()])); self.assertIn('沒有 TM01', r['error'])
 
     def test_stock_future(self):
-        w = [entry('CC01', name='聯電期01', kind='stock_future', product='CCF', stock='2303')]
-        t = self.feed(w); self.assertIn('沒有 CC01', t.future(t.load(), 'stock_future', DAY, '2303')['error'])
-        self.assertIn('白名單沒有', t.future(t.load(), 'stock_future', DAY, '2408')['error'])
+        w = [entry('CC01', name='聯電期01', kind='stock_future', product='CCF', stock='2303', shares=2000)]
+        t = self.feed(w); self.assertIn('沒有 CC01', t.future(t.load(), 'stock_future', DAY, '2303', Cal())['error'])
+        self.assertIn('白名單沒有', t.future(t.load(), 'stock_future', DAY, '2408', Cal())['error'])
 
     def test_micro_missing_in_snapshot_even_if_tx_ok(self):
         w = types.SimpleNamespace(tx=lambda: raw('index_future', src=ts('10:00')) | {'id': 'TX'}, overseas=lambda: [])
@@ -181,7 +183,8 @@ class Quotes(Base):
         with self.assertRaises(ab.ArenaError): ab.WatchTx('http://192.168.1.2:8000')
 
     def test_fugle_mapping_and_limit(self):
-        def fetch(url, headers=None):
+        def fetch(url, headers=None, before=None):
+            before()
             if 'quote' in url: return dict(symbol='2303', date='2026-12-28', name='聯電', lastPrice=82.0, previousClose=81.0, lastUpdated=ts('10:00') * 1e6, bids=[{'price': 81.9}], asks=[], total={'tradeVolume': 3})
             return dict(symbol='2303', date=self.cd, data=[dict(date='2026-12-28T09:01:00.000+08:00', open=1, high=2, low=1, close=2, volume=3)])
         slept = []; self.cd = '2026-12-28'
@@ -245,7 +248,7 @@ class Submit(Base):
         return ab.Submitter(c, quiet, clock=lambda: self.now, api=self.gh, sleep=quiet)
 
     def go(self, s, ai='gpt', v=1, window=W1, text=None, day=DAY):
-        return s.submit(ai, v, text or ab.test_plan(ai, v, DAY), day, window=window)
+        return s.submit(ai, v, text or ab.test_plan(ai, v, DAY), day)     # 時段由版本決定，window 只用來標示情境
 
     def live(self, **k):
         p = mock.patch.dict(os.environ, ARENA_LIVE='YES'); p.start(); self.addCleanup(p.stop); return self.sub('live', **k)
@@ -273,7 +276,7 @@ class Submit(Base):
         cfg = dict(self.cfg, ais={'gpt': dict(mode='inbox')}, github=dict(repo='o/r', branch='main', mode='live')); seen = []
         files = {'2026-12-28/gpt.md': [(at('08:10'), ab.test_plan('gpt', 1, DAY))], '2026-12-28/gpt_v2.md': [(at('09:25'), ab.test_plan('gpt', 2, DAY))]}
         with mock.patch.object(st, 'history', lambda repo, br, p, day, token='': (seen.append(p), files[p])[1]):
-            st.run_day(types.SimpleNamespace(cfg=cfg, market=None, clock=lambda: at('13:55'), log=quiet), DAY)
+            st.run_day(types.SimpleNamespace(cfg=cfg, market=None, clock=lambda: at('13:55'), log=quiet, cal=Cal()), DAY)
         r = ab.load_json(os.path.join(cfg['data_dir'], str(DAY), 'settle.json'), {})['result']['gpt']
         self.assertEqual((seen, r['has_v1'], r['has_v2']), (list(files), True, True))
 
@@ -329,7 +332,7 @@ class Submit(Base):
 
     def test_identity(self):
         s = self.live(); good = ab.test_plan('gpt', 1, DAY)
-        for kw in (dict(ai='claude', text=good), dict(v=2, text=good), dict(day=date(2026, 12, 24)), dict(text=good.replace('2026-12-28', '2026-12-24')), dict(window=None)):
+        for kw in (dict(ai='claude', text=good), dict(v=2, text=good), dict(day=date(2026, 12, 24)), dict(text=good.replace('2026-12-28', '2026-12-24'))):
             with self.assertRaises(ab.ArenaError): self.go(s, **kw)
         with self.assertRaises(ab.ArenaError): s.path('../x', 1, DAY)
         self.assertFalse(self.gh.puts)
@@ -595,21 +598,21 @@ class Verify(Base):
 
     def trial(self, o, h, l, x, hm='13:55', name='微台01'):
         ab.save_json(os.path.join(self.cfg['feed_dir'], 'trials.json'), {'TM01': dict(at=ts(hm), result='captured', quote=dict(name=name, open=o, high=h, low=l, last=x))})
-        return ab.verify_code(self.cfg, 'TM01', lambda *a, **k: self.REC)
+        return ab.verify_code(self.cfg, 'TM01', lambda *a, **k: self.REC, lambda: at('20:00'))
 
     def test_micro_verified_then_approved(self):
         for q in ((38002.0, 38201.0, 37899.0, 38101.0), (37800.0, 38201.0, 37700.0, 38101.0)):       # 只有日盤／夜盤＋日盤
             e = self.trial(*q); self.assertEqual((e['product'], e['month'], e['approved']), ('TMF', '202701', False))
-        w = ab.Whitelist(self.cfg['feed_dir']); self.assertIsNone(w.pick('micro_future', DAY)[0])     # 比對成功但沒核准，一樣不能用
-        ab.approve_code(self.cfg, 'TM01'); self.assertEqual(w.pick('micro_future', DAY)[0]['code'], 'TM01')
-        self.assertIsNone(w.pick('micro_future', date(2027, 1, 21))[0])                              # 過了最後交易日
+        w = ab.Whitelist(self.cfg['feed_dir']); self.assertIsNone(w.pick('micro_future', DAY, cal=Cal())[0])     # 比對成功但沒核准，一樣不能用
+        ab.approve_code(self.cfg, 'TM01', '202701', '2027-01-20', Cal()); self.assertEqual(w.pick('micro_future', DAY, cal=Cal())[0]['code'], 'TM01')
+        self.assertIsNone(w.pick('micro_future', date(2027, 1, 21), cal=Cal())[0])                              # 過了最後交易日
 
     def test_wrong_products(self):
         for q in ((38000.0, 38200.0, 37900.0, 38100.0), (38001.0, 38200.0, 37899.0, 38100.0), (1.0, 2.0, 3.0, 4.0), (1.0, 1.0, 1.0, 1.0)):
             with self.assertRaises(ab.ArenaError): self.trial(*q)                                    # 大台、小台、對不到、查不到股票
         with self.assertRaises(ab.ArenaError): self.trial(38002.0, 38201.0, 37899.0, 38101.0, hm='10:00')
         self.assertEqual(self.trial(82.0, 83.0, 81.0, 82.5)['stock'], '2303')
-        self.assertEqual((ab.near_month(date(2027, 1, 20)), ab.near_month(date(2027, 1, 21)), ab.near_month(date(2026, 12, 28))), ('202701', '202702', '202701'))
+        self.assertEqual((ab.last_trading_day(2027, 1, Cal()), ab.last_trading_day(2027, 2, Cal())), (date(2027, 1, 20), date(2027, 2, 17)))
 
 
 class Formal(Base):
@@ -630,7 +633,7 @@ class Formal(Base):
         w = types.SimpleNamespace(); f = Stocks(None); f.stock = lambda c: r | {'id': c}
         clock = lambda: at('13:55'); mk = ab.Market(cfg, Cal(), quiet, watch=w, fugle=f, clock=clock)
         with mock.patch.object(st, 'history', lambda repo, br, p, day, token='': [(at('08:10'), plan or self.PLAN)] if '_v1' in p else []):
-            st.run_day(types.SimpleNamespace(cfg=cfg, market=mk, clock=clock, log=quiet), DAY)
+            st.run_day(types.SimpleNamespace(cfg=cfg, market=mk, clock=clock, log=quiet, cal=Cal()), DAY)
         return ab.load_json(os.path.join(self.cfg['data_dir'], str(DAY), 'settle.json'), None)
 
     def test_ready_only_when_complete(self):

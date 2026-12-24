@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 TW = timezone(timedelta(hours=8))
 CONTESTANTS = [("Claude", "claude.md"), ("GPT", "gpt.md"), ("Gemini", "gemini.md"), ("Muse", "muse.md")]
 V1_DEADLINE = (8, 30)
+V2_OPEN = (9, 15)
 V2_DEADLINE = (9, 30)
 STATUS_NAME = "繳交狀態.md"
 
@@ -81,15 +82,19 @@ def hhmm(t):
 def check(day_str, now):
     day = datetime.strptime(day_str, "%Y-%m-%d").replace(tzinfo=TW)
     d1 = day.replace(hour=V1_DEADLINE[0], minute=V1_DEADLINE[1])
+    d2_open = day.replace(hour=V2_OPEN[0], minute=V2_OPEN[1])
     d2 = day.replace(hour=V2_DEADLINE[0], minute=V2_DEADLINE[1])
     folder_exists = os.path.isdir(day_str)
     rows, notes = [], []
 
     for name, fname in CONTESTANTS:
         path = f"{day_str}/{fname}"
-        commits = [c for c in commits_for(path)]
+        commits = [c for c in commits_for(path)] if os.path.exists(path) else []
+        # 第二版另存新檔（claude_v2.md）；舊做法寫在同一個檔案的也照算
+        path2 = path[:-3] + "_v2.md"
+        extra = commits_for(path2) if os.path.exists(path2) else []
         issues = []
-        if not commits or not os.path.exists(path):
+        if not commits and not extra:
             v1 = "缺交" if now >= d1 else "未到截止"
             v2 = "缺交" if now >= d2 else "未到截止"
             if now >= d1:
@@ -97,22 +102,32 @@ def check(day_str, now):
             rows.append((name, "沒有", v1, v2, "-", "、".join(issues) or "-"))
             continue
 
-        first_sha, first_t, first_author = commits[0]
-        last_sha, last_t, last_author = commits[-1]
+        last_sha, last_t, last_author = max(commits + extra, key=lambda c: c[1])
 
         # 第一版：第一次存進 repo 的時間
-        v1 = f"{hhmm(first_t)} {lateness(first_t, d1)}"
-        if first_t > d1:
-            issues.append("第一版遲交")
+        if commits:
+            first_t = commits[0][1]
+            v1 = f"{hhmm(first_t)} {lateness(first_t, d1)}"
+            if first_t > d1:
+                issues.append("第一版遲交")
+        else:
+            v1 = "缺交" if now >= d1 else "未到截止"
+            if now >= d1:
+                issues.append("只有第二版，第一版缺交")
 
         # 第二版：第一次之後、內容標「版本: 第二版」的最後一次 commit
         v2_commits = [c for c in commits[1:] if version_of(content_at(c[0], path)) == 2]
-        if version_of(content_at(first_sha, path)) == 2 and not v2_commits:
+        if commits and version_of(content_at(commits[0][0], path)) == 2 and not v2_commits:
             v2_commits = [commits[0]]
+        v2_commits += [c for c in extra if version_of(content_at(c[0], path2)) == 2]
+        v2_commits.sort(key=lambda c: c[1])
         on_time_v2 = [c for c in v2_commits if c[1] <= d2]
         if on_time_v2:
             t = on_time_v2[-1][1]
             v2 = f"{hhmm(t)} 準時"
+            if t < d2_open:
+                v2 = f"{hhmm(t)} 太早"
+                issues.append("第二版早於 09:15")
         elif v2_commits:
             t = v2_commits[0][1]
             v2 = f"{hhmm(t)} {lateness(t, d2)}"
@@ -121,26 +136,34 @@ def check(day_str, now):
             v2 = "未到截止"
         else:
             v2 = "沒交（照第一版）"
-            if any(first_t < c[1] <= d2 for c in commits[1:]):
+            if any(commits[0][1] < c[1] <= d2 for c in commits[1:]):
                 issues.append("有修改但沒標第二版")
 
-        late_edits = [c for c in commits if c[1] > d2]
+        late_edits = [c for c in commits + extra if c[1] > d2]
         if late_edits:
             issues.append(f"09:30 後又改 {len(late_edits)} 次")
 
-        latest = content_at(last_sha, path)
-        if version_of(latest) is None:
-            issues.append("沒標版本")
-        dk = date_ok(latest, day)
-        if dk is False:
-            issues.append("日期不是今天")
-        elif dk is None:
-            issues.append("日期沒寫或看不懂")
+        for label, fp, cs in (("", path, commits), ("第二版檔案", path2, extra)):
+            if not cs:
+                continue
+            latest = content_at(cs[-1][0], fp)
+            if version_of(latest) is None:
+                issues.append(f"{label}沒標版本")
+            elif label and version_of(latest) != 2:
+                issues.append("第二版檔案標成第一版")
+            dk = date_ok(latest, day)
+            if dk is False:
+                issues.append(f"{label}日期不是今天")
+            elif dk is None:
+                issues.append(f"{label}日期沒寫或看不懂")
 
-        # 覆蓋保護：自動流程改了不是它建立的檔案
-        for sha, t, author in commits[1:]:
-            if is_bot(author) and not is_bot(first_author):
-                issues.append(f"{hhmm(t)} 被自動流程 {author} 覆蓋（{sha[:7]}）")
+            # 覆蓋保護：自動流程改了不是它建立的檔案
+            for sha, t, author in cs[1:]:
+                if is_bot(author) and not is_bot(cs[0][2]):
+                    issues.append(f"{label}{hhmm(t)} 被自動流程 {author} 覆蓋（{sha[:7]}）")
+            # 第二版檔案只能新建一次
+            if label and len(cs) > 1:
+                issues.append(f"第二版檔案建立後又被改 {len(cs) - 1} 次（{'、'.join(c[2] for c in cs[1:])}）")
 
         rows.append((name, "有", v1, v2, f"{hhmm(last_t)} {last_author}", "、".join(issues) or "-"))
 
@@ -149,7 +172,7 @@ def check(day_str, now):
         "",
         f"檢查時間：{now.strftime('%Y-%m-%d %H:%M')}（台灣時間），由 `.github/workflows/submission-check.yml` 自動產生，每次檢查整份重寫，舊結果看 git 紀錄。",
         "",
-        "時間一律用 commit 時間（台灣時間）。第一版截止 08:30，第二版截止 09:30。",
+        "時間一律用 commit 時間（台灣時間）。第一版截止 08:30，第二版 09:15 到 09:30。",
         "這份只記錄繳交狀況，不改任何參賽者的檔案，也不影響其他參賽者。是否計分照 題目.md。",
         "",
     ]
