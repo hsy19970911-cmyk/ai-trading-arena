@@ -1,0 +1,7 @@
+config.json
+arena_data/
+arena_inbox/
+arena_feed/
+*.bak
+*.patched.py
+__pycache__/

@@ -5,11 +5,12 @@
 不下單、不連網、不改任何看盤狀態。每個對外函式都自己接住例外，出錯不會影響看盤。
 """
 import json, os, threading, time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FEED = os.path.join(HERE, 'arena_feed')
 MICRO_CANDIDATES = ['TMF00', 'TM00']   # 群益微台近月代碼尚未確認：名稱含「微」才算數
+TW = timezone(timedelta(hours=8))
 TRY_SEC, MAX_CODES = 90, 20
 KEEP_SEC = 36 * 3600
 
@@ -54,7 +55,7 @@ def _start():
 
 def _quiet(now):
     """只在非日盤時段試微台代碼：代碼錯會讓整頁訂閱被退回約 10 秒，不能在盤中試。"""
-    d = datetime.fromtimestamp(now)
+    d = datetime.fromtimestamp(now, TW)
     return d.weekday() >= 5 or not ('08:25' <= d.strftime('%H:%M') < '13:50')
 
 
@@ -62,10 +63,12 @@ def wanted():
     """要加訂的代碼，接在看盤程式自己的名單後面。"""
     try:
         _start()
-        now = now_fn(); day = datetime.fromtimestamp(now).strftime('%Y%m%d')
+        now = now_fn(); day = datetime.fromtimestamp(now, TW).strftime('%Y%m%d')
         if _s['day'] != day:
             _s.update(day=day, banned=set())
         out = []
+        if not _quiet(now):
+            _s['since'] = 0.0                                    # 進入盤中就先停試，不算失敗
         if _s['micro']:
             out.append(_s['micro'])
         elif _s['i'] < len(MICRO_CANDIDATES) and _quiet(now):
@@ -77,6 +80,8 @@ def wanted():
             else:
                 _s['err'] = '微台代碼都試過了，沒有一個名稱是微台'
         codes = (_load('want.json', {}) or {}).get('codes') or []
+        if _s['since'] and not _s['micro']:
+            codes = []                                           # 試代碼時只送那一個，失敗才不會連累個股期
         out += [c for c in codes if isinstance(c, str) and c.isalnum() and c not in out][:MAX_CODES]
         out = [c for c in out if c not in _s['banned']]
         _s['offered'] = out
@@ -94,8 +99,7 @@ def rejected():
             return
         if not _s['micro'] and _s['since']:
             _s['i'] += 1; _s['since'] = 0.0
-            if len(off) == 1:
-                return
+            return
         extra = [c for c in off if c != _s['micro']]
         _s['banned'] |= set(extra or off)
         _s['err'] = '訂閱被退回，今天停用：' + ','.join(extra or off)

@@ -1,0 +1,21 @@
+{
+ "port": 8010,
+ "watch_url": "http://127.0.0.1:8000",
+ "feed_dir": "../arena_feed",
+ "sf_list": "../sf_list.json",
+ "rules_file": "題目.md",
+ "data_dir": "arena_data",
+ "inbox_dir": "arena_inbox",
+ "stocks": ["2303", "2408", "2382", "3231", "2891", "2603"],
+ "futures": ["2303", "2408"],
+ "extra_closed": [],
+ "github": {"repo": "hsy19970911-cmyk/ai-trading-arena", "branch": "claude/arena-bridge", "mode": "test"},
+ "ais": {
+  "gemini": {"mode": "api", "model": "gemini-3.5-flash-lite"},
+  "gpt": {"mode": "inbox", "model": "gpt-6-luna", "allow_paid": false},
+  "claude": {"mode": "inbox", "model": "claude-haiku-4-5", "allow_paid": false},
+  "muse": {"mode": "inbox", "model": "muse-ember-1.1", "allow_paid": false}
+ },
+ "settle": {"fill": "close", "target": "T1", "margin": {"TMF": null, "stock_future_rate": null},
+            "balances": {"stock": 100000, "future": 140000}}
+}
