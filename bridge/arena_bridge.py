@@ -22,7 +22,7 @@ KEY_ENV = {'gemini': 'GEMINI_API_KEY', 'gpt': 'OPENAI_API_KEY', 'muse': 'META_AP
 SECRET_ENV = list(KEY_ENV.values()) + ['FUGLE_API_KEY', 'ARENA_GITHUB_TOKEN']
 STALE = {'index_future': 120, 'micro_future': 120, 'stock_future': 300, 'stock': 180}
 FEED_DEAD = 15                       # 旁路檔超過幾秒沒更新＝看盤程式或旁路停了
-V1_OPEN, V1_END, V2_OPEN, V2_END = '08:00', '08:30', '09:20', '09:30'
+V1_OPEN, V1_END, V2_OPEN, V2_END = '08:00', '08:30', '09:21', '09:30'   # 09:21：等 09:15–09:20 那根 5 分 K 走完
 SETTLE_AT = '13:50'
 BANNED = {'2330', '2454', '2317', '2308', '3711'}      # 題目.md 第五節（2026-12-19 名單）
 
@@ -255,7 +255,11 @@ class CapitalTap:
         self.folder = folder
 
     def load(self, full=False):
-        j = load_json(os.path.join(self.folder, 'full.json' if full else 'quotes.json'), None)
+        for _ in range(5):                                        # Windows 上剛好碰到對方在換檔會讀取失敗，重讀即可
+            j = load_json(os.path.join(self.folder, 'full.json' if full else 'quotes.json'), None)
+            if j:
+                break
+            time.sleep(0.05)
         if not j:
             raise ArenaError('沒有群益旁路檔（arena_tap 還沒安裝或沒開看盤程式）')
         age = time.time() - (j.get('written_at') or 0)
@@ -353,6 +357,7 @@ def finish(raw, now, trading):
         st = 'fresh'
     today = [b for b in raw['m1'] if b[0] >= raw['m1'][-1][0] - 20 * 3600]
     done = [b for b in today if b[0] + 60 <= ts]
+    r['first_bar'] = iso(today[0][0]) if today else None
     r.update(status=st, usable=st == 'fresh', source_time=iso(src), received_time=iso(raw.get('received_ts')), age_seconds=age,
              bars_1m=show_bars(done[-45:], 1), bars_5m=show_bars(bars5(today, ts)[-60:], 5))
     return r
@@ -368,7 +373,7 @@ class Market:
         self.watch = watch or WatchTx(cfg['watch_url'])
         self.tap = tap or CapitalTap(cfg['feed_dir'])
         self.fugle = fugle or Fugle()
-        self.lock, self.last = threading.Lock(), None
+        self.lock, self.last = threading.RLock(), None
 
     def _try(self, id_, kind, fn):
         try:
@@ -426,10 +431,11 @@ class Market:
             return snap
 
     def latest(self, max_age=30):
-        s = self.last
-        if s and (self.clock() - datetime.fromisoformat(s['as_of'])).total_seconds() <= max_age:
-            return s
-        return self.build()
+        with self.lock:                                           # 同時來讀的人排隊，後到的拿同一份
+            s = self.last
+            if s and (self.clock() - datetime.fromisoformat(s['as_of'])).total_seconds() <= max_age:
+                return s
+            return self.build()
 
     def extra(self, plan):
         """某一家自己選的、共用名單沒有的股票。只給那一家，避免洩漏別人的選股。"""
@@ -841,7 +847,8 @@ def probe(market):
         good = q['status'] in ('fresh', 'closed') and q['last'] is not None and bool(q['bars_1m'])
         ok &= good
         print(f'{"通過" if good else "未過"}　{q["kind"]:<13}{q["id"]:<8}狀態={q["status"]}　來源={q["source"]}　'
-              f'行情時間={q["source_time"]}　1分K={len(q["bars_1m"])}　5分K={len(q["bars_5m"])}　{q["error"] or ""}')
+              f'行情時間={q["source_time"]}　1分K={len(q["bars_1m"])}　5分K={len(q["bars_5m"])}　第一根={(q["first_bar"] or "-")[11:16]}　{q["error"] or ""}')
+    print('核對：流動性好的現股，第一根 1 分 K 應該是 09:00；如果是 09:01，代表來源標的是結束時間，請先不要上線')
     print('盤中即時性：' + ('全部通過' if all(q['usable'] for q in s['quotes']) else '還沒全部通過（要在 09:05～13:20 執行才算數）'))
     return ok
 
@@ -867,6 +874,9 @@ def submit_test(cfg, log, sub=None):
 
 
 def main(argv):
+    for s in (sys.stdout, sys.stderr):
+        if hasattr(s, 'reconfigure'):
+            s.reconfigure(errors='replace')                       # Windows 主控台印不出的字不要讓程式停掉
     cmd = argv[0] if argv else ''
     if cmd not in ('probe', 'snapshot', 'submit-test', 'run', 'settle'):
         print(__doc__); return 2
