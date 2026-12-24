@@ -103,20 +103,28 @@ class B1Live(F.Stage1Verdict):
 class C6Close(unittest.TestCase):
     J = [{'Date': '1151228', 'Code': '2303', 'ClosingPrice': '100.00'}]
 
-    def go(self, last='13:30', j=None, **k):
+    def go(self, last='13:30', j=None, compat=False, **k):
         r = raw(src=ts('13:30'), cover=[]) | {'m1': [[int(ts('09:00')), 1, 1, 1, 1, 1], [int(ts(last)), 100, 100, 100, 100, 5]]} | k
-        def fetch(u):
-            if j == 'err': raise ab.CertError('openapi.twse.com.tw', ab.NO_SKI)
+        def fetch(u, log):
+            self.assertEqual(u, ab.DAILY_CLOSE_URL)
+            if j == 'err': raise ab.ArenaError('斷線')
+            if compat: log('warn', 'tls_compat', reason=ab.NO_SKI)
             return self.J if j is None else j
-        return stage1.close_rows({'2303': r}, fetch)
+        rows = stage1.close_rows({'2303': r}, ['2303'], fetch); self.assertNotIn('100', str(rows)); return rows
 
     def test_rules(self):
-        r = self.go(); self.assertIs(r[0][0], True); self.assertIn('13:30', r[0][1]); self.assertNotIn('100', str(r))
-        self.assertIs(self.go('14:30')[0][0], False); self.assertIn('14:30', self.go('14:30')[0][1]); self.assertIs(self.go('13:25')[0][0], False)
-        self.assertIs(self.go(j=[dict(self.J[0], ClosingPrice='99')])[0][0], False)
-        for j in ([], [dict(self.J[0], Date='1151225')], [dict(self.J[0], ClosingPrice='--')], [{'Code': '2303'}]): self.assertIsNone(self.go(j=j)[0][0])
-        r = self.go(j='err'); self.assertIsNone(r[0][0]); self.assertIn('查不到', r[0][1]); self.assertIn('憑證', r[1][1])                      # 嚴格憑證失敗就是未驗，不放寬
+        r = self.go(); self.assertIs(r[1][0], True); self.assertIn('13:30', r[1][1]); self.assertIn('1/1', r[2][1]); self.assertIn('1151228', r[0][1]); self.assertIn('嚴格憑證驗證', r[0][1])
+        self.assertIn('相容模式', self.go(compat=True)[0][1])
+        for k in (dict(last='14:30'), dict(last='13:25'), dict(j=[dict(self.J[0], ClosingPrice='99')])): r = self.go(**k); self.assertIs(r[1][0], False); self.assertIn('0/1', r[2][1])
+        for j in ([], [dict(self.J[0], Date='1151225')], [dict(self.J[0], ClosingPrice='--')], [dict(self.J[0], Code='2330')], [{'Code': '2303'}]): r = self.go(j=j); self.assertIsNone(r[1][0]); self.assertIn('0/1', r[2][1])
+        r = self.go(j='err'); self.assertIsNone(r[1][0]); self.assertIn('查不到', r[1][1]); self.assertIn('斷線', r[0][1])
         self.assertEqual(self.go(source_ts=ts('10:00'))[0][0], stage1.INFO)
+
+    def test_compat_allows_only_this_api(self):
+        u = ab.DAILY_CLOSE_URL; self.assertTrue(ab.compat_allowed(u))
+        for x in (u + '?x=1', u + '/', u.replace('https', 'http'), u.replace('STOCK_DAY_ALL', 'STOCK_DAY_AVG_ALL'), 'https://openapi.twse.com.tw/', ab.TAIFEX_DAILY, ab.Fugle.BASE, 'https://api.github.com/'):
+            self.assertFalse(ab.compat_allowed(x), x)
+            with mock.patch.object(ab, 'http_json', side_effect=ab.CertError('h', ab.NO_SKI)), mock.patch.object(ab.urllib.request, 'build_opener', side_effect=AssertionError('不該連線')), self.assertRaises(ab.CertError): ab.twse_json(x)
 
 
 class B2Holiday(unittest.TestCase):

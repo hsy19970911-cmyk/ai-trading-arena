@@ -205,7 +205,7 @@ class HolidayTls(T.Base):
             if reason: raise ab.CertError('www.twse.com.tw', reason)
             return 'strict'
         with mock.patch.object(ab, 'http_json', strict), mock.patch.object(ab, '_compat_get', lambda u: got.append(u) or 'compat'):
-            try: r = ab.holiday_json(url, lambda lv, ev, **k: logs.append((ev, k['reason'])))
+            try: r = ab.twse_json(url, lambda lv, ev, **k: logs.append((ev, k['reason'])))
             except ab.CertError as e: r = e.reason
         return r, got, logs
 

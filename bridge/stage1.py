@@ -12,7 +12,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import arena_bridge as ab
 
-MIN_TESTS = 188                    # 少於這個數字＝測試沒有載入完整，不能算通過
+MIN_TESTS = 189                    # 少於這個數字＝測試沒有載入完整，不能算通過
 REPORT = os.path.join(HERE, 'stage1_report.txt')
 INFO = 'info'                      # 只是說明，不列入判定
 MARK = {True: '通過', False: '未過', None: '未驗', INFO: '－－'}
@@ -96,7 +96,7 @@ def live_rows(shots, codes):
     return out
 
 
-def holiday(now, extra, query=ab.holiday_json):
+def holiday(now, extra, query=ab.twse_json):
     """不管今天是不是週末，都真的連一次證交所。回傳 (報告列, 查到的資料或 None)。"""
     compat = []
     try:
@@ -142,9 +142,6 @@ def quotes(market, why=(), stocks=None, sleep=time.sleep, gap=35):
     return out
 
 
-TWSE_DAILY = 'https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL'
-
-
 class Probe(ab.Fugle):
     """留下富果原始資料，用來看最後一根 K 線。只留在記憶體。"""
     def __init__(self):
@@ -155,17 +152,20 @@ class Probe(ab.Fugle):
         return r
 
 
-def close_rows(raws, fetch=ab.http_json):
-    """收盤後：最後一根 K 線是不是 13:30、價格是否等於報價、是否等於證交所公布的正式收盤價。只報相不相同，不印價格。"""
+def close_rows(raws, stocks, fetch=ab.twse_json):
+    """收盤後：最後一根 K 線是不是 13:30、價格是否等於報價、是否等於證交所公布的正式收盤價（股票代號和日期都要相同）。只報相不相同，不印價格。"""
     tw = lambda x: datetime.fromtimestamp(x, ab.TW)
     done = {c: r for c, r in raws.items() if not r['error'] and r['m1'] and r['source_ts'] and tw(r['source_ts']).strftime('%H:%M') >= '13:30'}
     if not done:
         return [(INFO, '收盤驗證：還沒有收盤資料，13:35 以後再跑')]
-    try:                                                          # 一律嚴格憑證，不用相容模式
-        table, err = {r['Code']: r for r in fetch(TWSE_DAILY)}, ''
+    compat = []
+    try:
+        table, err = {r['Code']: r for r in fetch(ab.DAILY_CLOSE_URL, lambda level, event, **k: compat.append(k.get('reason', event)))}, ''
     except Exception as e:
         table, err = {}, f'{type(e).__name__}: {e}'
-    out = []
+    tls = f'嚴格驗證沒過（{compat[-1]}），改用相容模式' if compat else '沒有連成功' if err else '通過嚴格憑證驗證'
+    dates = '、'.join(sorted({str(r.get('Date')) for r in table.values()})[:3]) or '無'
+    out = [(INFO, f'證交所每日收盤資料：{len(table)} 檔，資料日期 {dates}，TLS：{tls}' + (f'，查不到的原因={err}' if err else ''))]
     for c, r in sorted(done.items()):
         last, day = r['m1'][-1], tw(r['source_ts'])
         hm, same = tw(last[0]).strftime('%H:%M'), last[4] == r['last'] and last[5] > 0 and tw(last[0]).date() == day.date()
@@ -177,7 +177,8 @@ def close_rows(raws, fetch=ab.http_json):
         official = '查不到' if err else '還沒有這一天的資料' if price is None else '相同' if price == last[4] else '不同'
         ok = False if hm != '13:30' or not same or official == '不同' else None if price is None else True
         out.append((ok, f'{c} 收盤驗證（{day:%m/%d}）：最後一根 K 線 {hm}，和報價{"相同" if same else "不同"}，和證交所正式收盤價：{official}'))
-    return out + ([(INFO, f'證交所每日收盤資料查不到：{err}')] if err else [])
+    n = sum(ok is True for ok, _ in out)
+    return out + [(INFO, f'三方核對（K 線、報價、證交所）一致：{n}/{len(stocks)} 檔')]
 
 
 def clipboard():
@@ -271,7 +272,7 @@ def main():
         with tempfile.TemporaryDirectory() as tmp:
             cal = ab.Calendar(os.path.join(tmp, 'holidays.json'), cfg['extra_closed'], fetch=once, log=lambda *a, **k: why.append(k.get('error', '')))
             f = Probe()
-            return rows + quotes(ab.Market(cfg, cal, lambda *a, **k: None, fugle=f), why, cfg['stocks'] if has_fu else None) + (close_rows(f.raw) if has_fu else [])
+            return rows + quotes(ab.Market(cfg, cal, lambda *a, **k: None, fugle=f), why, cfg['stocks'] if has_fu else None) + (close_rows(f.raw, cfg['stocks']) if has_fu else [])
     lines = [f'練蠱 Windows 第一階段驗收　{ab.now_tw():%Y-%m-%d %H:%M:%S}（台灣時間）　程式指紋 {fingerprint()}']
     every = []
     for title, fn in (('Python 相容性', python_ok), ('離線測試', offline),

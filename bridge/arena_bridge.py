@@ -166,7 +166,14 @@ def is_holiday_url(url):
     return re.fullmatch(re.escape(HOLIDAY_BASE) + r'20\d\d0101', url, re.ASCII) is not None
 
 
+# 證交所公開的每日收盤資料，只用來核對正式收盤價
+DAILY_CLOSE_URL = 'https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL'
 NO_SKI = 'Missing Subject Key Identifier'
+
+
+def compat_allowed(url):
+    """相容模式只准這兩種網址，要完全相同：證交所休市日（只有年度可變）、每日收盤資料。"""
+    return is_holiday_url(url) or url == DAILY_CLOSE_URL
 
 
 def compat_context():
@@ -177,33 +184,33 @@ def compat_context():
 
 
 def _compat_get(url):
-    """相容模式：只能 GET 證交所公開休市日的網址（只有年度可以變），不帶任何金鑰，也不跟著轉址。"""
-    if not is_holiday_url(url):
-        raise ArenaError('相容模式只限證交所休市日查詢')
+    """相容模式：只能 GET compat_allowed 准許的公開網址，不帶任何金鑰，也不跟著轉址。"""
+    if not compat_allowed(url):
+        raise ArenaError('相容模式只限證交所休市日和每日收盤資料')
     op = urllib.request.build_opener(urllib.request.HTTPSHandler(context=compat_context()), _NoRedirect())
     try:
         with op.open(urllib.request.Request(url, headers={'Accept': 'application/json', 'User-Agent': 'arena-bridge'}, method='GET'), timeout=20) as r:
             return json.loads(r.read().decode('utf-8'))
     except urllib.error.HTTPError as e:
-        raise HttpError(e.code, 'www.twse.com.tw') from None
+        raise HttpError(e.code, urllib.parse.urlsplit(url).netloc) from None
 
 
-def holiday_json(url, log=lambda *a, **k: None):
+def twse_json(url, log=lambda *a, **k: None):
     """每次都先用嚴格驗證。只有確認是「憑證缺少 Subject Key Identifier」才改用相容模式，而且一定留下紀錄。
     其他憑證錯誤（過期、來源不信任、網域不符、缺別的欄位）一律照樣失敗。"""
     try:
         return http_json(url)
     except CertError as e:
-        if e.reason != NO_SKI or not is_holiday_url(url):
+        if e.reason != NO_SKI or not compat_allowed(url):
             raise
-        log('warn', 'tls_compat', host='www.twse.com.tw', reason=e.reason, relaxed='VERIFY_X509_STRICT')
+        log('warn', 'tls_compat', host=urllib.parse.urlsplit(url).netloc, reason=e.reason, relaxed='VERIFY_X509_STRICT')
         return _compat_get(url)
 
 
 class Calendar:
     """證交所休市日，每天重查。當天查不到就回傳 None（不確定），不沿用前幾天的舊資料；排程一律停止。"""
     def __init__(self, cache, extra_closed=(), fetch=None, log=lambda *a, **k: None, clock=now_tw):
-        fetch = fetch or (lambda url: holiday_json(url, log))
+        fetch = fetch or (lambda url: twse_json(url, log))
         self.cache, self.extra, self.fetch, self.log, self.clock = cache, set(extra_closed), fetch, log, clock
         self.tried = 0
 
