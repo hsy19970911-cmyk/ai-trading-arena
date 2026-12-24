@@ -5,13 +5,14 @@
 不安裝、不修改、不重開看盤程式；GitHub 只在測試分支的 test/arena-bridge/ 新建檔案。
 """
 import base64, getpass, hashlib, io, os, platform, re, struct, sys, tempfile, time, unittest
+from datetime import datetime
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import arena_bridge as ab
 
-MIN_TESTS = 183                    # 少於這個數字＝測試沒有載入完整，不能算通過
+MIN_TESTS = 186                    # 少於這個數字＝測試沒有載入完整，不能算通過
 REPORT = os.path.join(HERE, 'stage1_report.txt')
 INFO = 'info'                      # 只是說明，不列入判定
 MARK = {True: '通過', False: '未過', None: '未驗', INFO: '－－'}
@@ -141,6 +142,44 @@ def quotes(market, why=(), stocks=None, sleep=time.sleep, gap=35):
     return out
 
 
+TWSE_DAILY = 'https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL'
+
+
+class Probe(ab.Fugle):
+    """留下富果原始資料，用來看最後一根 K 線。只留在記憶體。"""
+    def __init__(self):
+        super().__init__(); self.raw = {}
+
+    def stock(self, code):
+        self.raw[code] = r = super().stock(code)
+        return r
+
+
+def close_rows(raws, fetch=ab.http_json):
+    """收盤後：最後一根 K 線是不是 13:30、價格是否等於報價、是否等於證交所公布的正式收盤價。只報相不相同，不印價格。"""
+    tw = lambda x: datetime.fromtimestamp(x, ab.TW)
+    done = {c: r for c, r in raws.items() if not r['error'] and r['m1'] and r['source_ts'] and tw(r['source_ts']).strftime('%H:%M') >= '13:30'}
+    if not done:
+        return [(INFO, '收盤驗證：還沒有收盤資料，13:35 以後再跑')]
+    try:                                                          # 一律嚴格憑證，不用相容模式
+        table, err = {r['Code']: r for r in fetch(TWSE_DAILY)}, ''
+    except Exception as e:
+        table, err = {}, f'{type(e).__name__}: {e}'
+    out = []
+    for c, r in sorted(done.items()):
+        last, day = r['m1'][-1], tw(r['source_ts'])
+        hm, same = tw(last[0]).strftime('%H:%M'), last[4] == r['last'] and last[5] > 0 and tw(last[0]).date() == day.date()
+        o = table.get(c) or {}
+        try:
+            price = float(str(o['ClosingPrice']).replace(',', '')) if re.sub(r'\D', '', str(o['Date'])) in (f'{day.year - 1911}{day:%m%d}', f'{day:%Y%m%d}') else None
+        except (KeyError, ValueError):
+            price = None
+        official = '還沒有這一天的資料' if price is None else '相同' if price == last[4] else '不同'
+        ok = False if hm != '13:30' or not same or official == '不同' else None if price is None else True
+        out.append((ok, f'{c} 收盤驗證（{day:%m/%d}）：最後一根 K 線 {hm}，和報價{"相同" if same else "不同"}，和證交所正式收盤價：{official}'))
+    return out + ([(INFO, f'證交所每日收盤資料查不到：{err}')] if err else [])
+
+
 def clipboard():
     """只有使用者按 Ctrl+V 時才會讀剪貼簿。"""
     try:
@@ -231,7 +270,8 @@ def main():
             return j
         with tempfile.TemporaryDirectory() as tmp:
             cal = ab.Calendar(os.path.join(tmp, 'holidays.json'), cfg['extra_closed'], fetch=once, log=lambda *a, **k: why.append(k.get('error', '')))
-            return rows + quotes(ab.Market(cfg, cal, lambda *a, **k: None), why, cfg['stocks'] if has_fu else None)
+            f = Probe()
+            return rows + quotes(ab.Market(cfg, cal, lambda *a, **k: None, fugle=f), why, cfg['stocks'] if has_fu else None) + (close_rows(f.raw) if has_fu else [])
     lines = [f'練蠱 Windows 第一階段驗收　{ab.now_tw():%Y-%m-%d %H:%M:%S}（台灣時間）　程式指紋 {fingerprint()}']
     every = []
     for title, fn in (('Python 相容性', python_ok), ('離線測試', offline),

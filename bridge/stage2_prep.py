@@ -18,7 +18,7 @@ sys.path.insert(0, HERE)
 import apply_tap_patch as ap, arena_bridge as ab, arena_tap as tap, stage1
 
 # 人工審核過的 12/22 版（檔案指紋 09c1067f36a2）裡，掛勾所在的兩個函式
-REVIEWED = {'page1_sync': '98d3d944c589', 'OnNotifyQuoteLONG': '45557fc98027'}
+REVIEWED = {'page1_sync': '4d01317c67ef', 'OnNotifyQuoteLONG': '2b67907f5276'}
 INFO = stage1.INFO
 SAFE = ('abs all any bool dict enumerate filter float frozenset getattr hasattr int isinstance len list map max min print range repr reversed round '
         'set sorted str sum tuple zip Exception ValueError KeyError TypeError IndexError AttributeError').split()
@@ -35,8 +35,9 @@ def functions(text):
 
 
 def shape(src):
-    """函式內容的指紋；空白和註解不影響。"""
-    return hashlib.sha256(ast.dump(ast.parse(src)).encode()).hexdigest()[:12]
+    """函式原始碼的指紋：直接用文字算，只忽略換行格式和行尾空白。
+    不用 ast.dump，因為各版 Python 的輸出不同，同一份檔案會被誤判成不同。"""
+    return hashlib.sha256('\n'.join(l.rstrip() for l in src.strip().splitlines()).encode()).hexdigest()[:12]
 
 
 def unreviewed(text):
@@ -137,7 +138,7 @@ def rehearse(path, backup_root, simulate_sha=''):
         miss = hook_places(new)
         out.append((not miss, '掛勾用到的變數都存在' if not miss else '；'.join(miss)))
         diff = unreviewed(text)
-        out.append((None if diff else True, f'和審核過的 12/22 版不同，要先人工檢查：{"、".join(diff)}' if diff else '掛勾所在的兩個函式和審核過的 12/22 版相同'))
+        out.append((None if diff else True, f'和審核過的 12/22 版不同，要先人工檢查：{"、".join(n + " 指紋 " + (shape(functions(text)[n]) if n in functions(text) else "找不到") for n in diff)}' if diff else '掛勾所在的兩個函式和審核過的 12/22 版相同'))
         try:
             if not simulate_sha:
                 out.append((INFO, '純靜態檢查，沒有執行看盤程式的任何程式碼'))

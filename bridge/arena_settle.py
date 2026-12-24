@@ -448,7 +448,11 @@ def completeness(raw, day, daily=None, want=None):
         if not raw.get('closed') and (raw.get('source_ts') or 0) < t0 + 810 * 60:
             return '沒有收到這檔股票 13:30 的收盤', None
         # 收盤價要有兩個證據：報價，加上 13:30 收盤集合競價真的有成交的那根 K 線
-        tail = [x for x in rows if x[0] >= t0 + 810 * 60 and x[5] > 0]
+        # 只認剛好 13:30 那一根。之後還有 K 線（盤後定價、延後收盤）就不猜，交給人工
+        at = datetime.fromisoformat(f'{day}T{CLOSE_BAR}:00+08:00').timestamp()
+        if any(x[0] > at for x in rows):
+            return '13:30 以後還有 K 線，不能確認哪一根是正式收盤', None
+        tail = [x for x in rows if x[0] == at and x[5] > 0]
         if not tail:
             return '沒有 13:30 收盤成交的 K 線，收盤價不能確認', None
         if not ab.num(raw['last']) or tail[-1][4] != raw['last']:
@@ -465,6 +469,7 @@ def completeness(raw, day, daily=None, want=None):
     return None, None
 
 
+CLOSE_BAR = '13:30'                  # 收盤集合競價那根 K 線的開始時間；設定檔的 close_bar 相同才算經過實機確認
 WAIT_DAILY = '期交所當天日報還沒有這個合約，收盤不能確認'
 
 
@@ -526,7 +531,8 @@ def fetch_bars(runner, day, need, folder):
         except Exception as e:
             runner.log('warn', 'taifex_daily_failed', error=ab.redact(e)[:160])
     for k in todo:
-        why, px = completeness(raws[k], day, daily, k) if k in raws else ('15:00 以前沒有留下日盤資料', None)
+        why, px = ('富果收盤 K 線的時間還沒實機確認（close_bar）', None) if k[0] == '現股當沖' and cfg['settle'].get('close_bar') != CLOSE_BAR else \
+            completeness(raws[k], day, daily, k) if k in raws else ('15:00 以前沒有留下日盤資料', None)
         if why:
             lack[k] = why
         else:

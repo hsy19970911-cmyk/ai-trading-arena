@@ -785,12 +785,13 @@ def version_of(text):
     num = lambda c: '一二三四五'.find(c) + 1 or int(c)
     main, rest = num(m[1]), m[2]
     for x in re.finditer(r'第\s*([一二三四五\d])\s*版|(?<![A-Za-z])[vV]\s*(\d)(?!\d)|(?<![\d第])([一二三四五\d])\s*版|(?<!\d)[/／、,，&＆+＋~～及和與跟或至到-]\s*([一二12１２])(?=\s*(?:$|[)）/／、，]))', rest):
-        if num(next(g for g in x.groups() if g)) == main:
+        other = num(next(g for g in x.groups() if g))
+        if other == main:
             continue
-        # 提到另一版：只有第二版說明自己是在修正第一版，才不算模糊
+        # 提到另一版：只有第二版說明自己是在修正第一版，才不算模糊；其他版次（第三版等）一律拒絕
         before = re.search(r'(修正|修改|更新|取代|調整|沿用|延續|參考|依據|根據|原)了?\s*$', rest[:x.start()])
         after = re.match(r'\s*的?\s*(作廢|取消|失效|修正|修改|更新|調整)', rest[x.end():])
-        if main != 2 or not (before or after) or not re.search('第|版', x[0]):
+        if (main, other) != (2, 1) or not (before or after) or not re.search('第|版', x[0]):
             return None
     return main
 
@@ -1150,8 +1151,8 @@ NO_DATA = ('行情授權還沒確認，所以這裡不提供行情。請自己�
 
 
 def safe_own(text):
-    """行情沒授權時，第一版只送這些欄位：代號、方向、規格，以及整欄只有一個數字的停損、T1、T2。
-    進場條件、理由、昨收資料、看法等自由文字可能夾帶行情，一律不送。"""
+    """行情沒授權時，第一版只送代號、方向、規格。停損、T1、T2 等價格，以及進場條件、理由、
+    昨收資料等文字都不送；完整的第一版只留在本機。"""
     L = []
     for s, items in parse_plan(text).items():
         L.append(f'{s}: ' + ('' if items else '無'))
@@ -1159,7 +1160,6 @@ def safe_own(text):
             code = re.match(r'[0-9]{4,6}(?!\d)', it.get('代號', ''))
             row = {'代號': code[0] if code else '', '方向': {1: '多', -1: '空'}.get(side_of(it.get('方向') or it.get('動作')), ''),
                    '規格': it.get('規格') if it.get('規格') in ('一般', '小型') else ''}
-            row.update({k: it[k] for k in ('停損', 'T1', 'T2') if re.fullmatch(r'\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d{1,6}(?:\.\d{1,2})?', it.get(k, ''))})
             L.append('  - ' + '，'.join(f'{k}: {v}' for k, v in row.items() if v))
     return '\n'.join(L)
 
@@ -1172,7 +1172,7 @@ def make_prompt(ai, version, day, rules, snap, own='', extra=(), review=''):
          f'共用行情快照（四家相同）：\n{json.dumps(snap, ensure_ascii=False)}']
     if snap is None:
         s[2:], extra = [NO_DATA], ()
-        own = own and safe_own(own) + '\n（行情授權沒開，所以只列出這些欄位；進場條件等文字沒有附上。）'
+        own = own and safe_own(own) + '\n（行情授權沒開，所以只列出這些欄位；價格和條件沒有附上，不可以自己猜第一版寫了多少。）'
     if extra:
         s.append('你自己第一版選股的行情（只有你看得到）：\n' + json.dumps(list(extra), ensure_ascii=False))
     if own:

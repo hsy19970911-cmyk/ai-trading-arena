@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """第五輪審核（GPT）的回歸測試。離線執行。"""
-import importlib.util, io, os, ssl, sys, unittest
+import importlib.util, io, os, shutil, ssl, sys, unittest
 from datetime import date, datetime
 from unittest import mock
 
@@ -17,16 +17,20 @@ class A1Own(R.DayH):
         r, gh, log = self.runner(Cal(), '09:21', True); self.cfg['allow_ai_market_data'] = False; os.makedirs(r.dir(DAY), exist_ok=True)
         with open(r.dir(DAY, 'gemini_v1.md'), 'w', encoding='utf-8') as f: f.write(self.V1)
         sent = []; r.ask = lambda ai, c, p: (sent.append(p), ab.test_plan('gemini', 2, DAY))[1]; r.tick(); self.assertEqual(len(sent), 1)
-        for w in ('1085.5', '47.35', '47.80', '12345', '聯電', '外資'): self.assertNotIn(w, sent[0])
-        for w in ('代號: 2303', '方向: 多', '停損: 98', 'T1: 105', 'T2: 110'): self.assertIn(w, sent[0])
+        for w in ('1085.5', '47.35', '47.80', '12345', '聯電', '外資', '停損: 98', 'T1: 105', 'T2: 110'): self.assertNotIn(w, sent[0])
+        for w in ('代號: 2303', '方向: 多'): self.assertIn(w, sent[0])
 
     def test_authorized_prompt_keeps_full_plan(self):
         self.assertIn('外資買超', ab.make_prompt('gemini', 2, DAY, '', {'x': 1}, self.V1)); self.assertNotIn('外資買超', ab.make_prompt('gemini', 2, DAY, '', None, self.V1))
 
-    def test_field_must_be_a_single_number(self):
-        for bad in ('98（現價 47.8）', '98 99 100', '前收 47.35 下方', '09:15 47.35'): self.assertNotIn('停損', ab.safe_own(T.Formal.PLAN.replace('停損: 98', '停損: ' + bad)), bad)
-        o = ab.safe_own(T.Formal.PLAN.replace('方向: 多', '方向: 多，昨收 47.35').replace('停損: 98', '停損: 1,098.5')); self.assertIn('停損: 1,098.5', o); self.assertNotIn('47.35', o); self.assertNotIn('聯電', o)
+    def test_no_prices_and_plan_kept_locally(self):
+        """第六輪審核：停損、T1、T2 也不送；完整的第一版留在本機。"""
+        o = ab.safe_own(T.Formal.PLAN.replace('方向: 多', '方向: 多，昨收 47.35')); self.assertEqual(o, '台指期規則: 無\n個股期: 無\n現股當沖: \n  - 代號: 2303，方向: 多')
         self.assertEqual(ab.safe_own('隨便貼 47.35 的行情'), '台指期規則: 無\n個股期: 無\n現股當沖: 無')
+        r, gh, log = self.runner(Cal(), '09:21', True); self.cfg['allow_ai_market_data'] = False; os.makedirs(r.dir(DAY), exist_ok=True); p = r.dir(DAY, 'gemini_v1.md')
+        with open(p, 'w', encoding='utf-8') as f: f.write(self.V1)
+        r.ask = lambda *a: ab.test_plan('gemini', 2, DAY); r.tick()
+        with open(p, encoding='utf-8') as f: self.assertEqual(f.read(), self.V1)
 
 
 class A2Close(R.ForH):
@@ -38,6 +42,18 @@ class A2Close(R.ForH):
         self.assertEqual(c(full['m1']), (None, 100.0)); body = full['m1'][:-1]; self.assertEqual(full['m1'][-1][0], ts('13:30'))
         for m1 in (body, full['m1'][:-6], body + [[int(ts('13:30')), 100, 100, 100, 100, 0]]): self.assertIn('K 線', c(m1)[0]); self.assertIsNone(c(m1)[1])
         self.assertIn('不同', c(body + [[int(ts('13:30')), 101, 101, 101, 101, 5]])[0])
+
+    def test_only_the_1330_bar(self):
+        """第六輪審核：14:30 的盤後 K 線不能當成收盤價。"""
+        full = raw(src=ts('14:31'), cover=self.COV, m1=raw(src=ts('13:30'))['m1']) | {'id': '2303', 'closed': True}; body = full['m1'][:-1]; b = lambda hm, v=5: [int(ts(hm)), 100, 100, 100, 100, v]
+        c = lambda m1: st.completeness(full | {'m1': m1}, DAY, None, ('現股當沖', '2303')); self.assertEqual(c(body + [b('13:30')]), (None, 100.0))
+        for m1 in (body + [b('14:30')], body + [b('13:30'), b('14:30')], body + [b('13:31')], body + [b('13:30'), b('13:33', 0)], body + [b('13:29')]): self.assertTrue(c(m1)[0]); self.assertIsNone(c(m1)[1])
+
+    def test_close_bar_must_be_confirmed(self):
+        full = raw(src=ts('13:30'), cover=self.COV) | {'closed': True}; self.assertTrue(self.run_(full)['ready'])
+        for v in (None, '', True, '13:25', '14:30'):
+            self.cfg['settle']['close_bar'] = v; shutil.rmtree(self.cfg['data_dir']); r = self.run_(full); self.assertFalse(r['ready'], v); self.assertIn('close_bar', str(r['result']['gpt']['not_ready']))
+        self.assertIsNone(ab.load_json(os.path.join(os.path.dirname(stage1.__file__), 'config.example.json'), {})['settle']['close_bar'])
 
     def test_missing_closing_bar_blocks_settlement(self):
         full = raw(src=ts('13:30'), cover=self.COV) | {'closed': True}; r = self.run_(full | {'m1': full['m1'][:-1]}); self.assertFalse(r['ready']); self.assertIsNone(r['result']['gpt']['accounts'])
@@ -64,7 +80,7 @@ class A3Plan(T.Base):
 
 class A4Version(unittest.TestCase):
     CASES = {**{v: None for v in ('第一版及第二版', '第二版與第一版', '第一版 第二版', '第二版 第一版', '第一版和第二版', '第一版、2', '第二版/1', 'v1 v2', '第一版-第二版', '第一版～第二版', '第一版（更新第二版）', '第二版（第一版）',
-             '第一版、第二版', '第一版+第二版', '第二版（第三版）', '第一版第二版', '1&2')},
+             '第一版、第二版', '第一版+第二版', '第二版（第三版）', '第一版第二版', '1&2', '第二版（沿用第三版）', '第二版（修正第三版）', '第二版（取代第四版）', '第三版（修正第一版）', '第二版（修正第一版及第三版）')},
              **{v: 2 for v in ('第二版', '第2版', '第二版（修正第一版）', '第二版（第一版作廢）', '第二版 修正第一版停損', '第二版（取代第一版）', '第二版（第1次修正）', '第二版（09:25 更新）', '第二版，1 檔取消', '第二版（2303 停損改 98）', '第二版 2026-12-2')},
              **{v: 1 for v in ('第一版', '第1版', '第一版 2026/12/1', '第一版（08:10）')}}
 
@@ -82,6 +98,25 @@ class B1Live(F.Stage1Verdict):
         self.assertIs(self.seq(1, 30, 59), True); self.assertIs(self.seq(1, 1, 59), True)
         self.assertIs(self.seq(10, 5, 59), False); self.assertIs(self.seq(10, 59, 30), False)          # 中間或最後倒退
         self.assertIsNone(self.seq(9, 9, 9)); self.assertIs(self.seq(1, None, 59), False); self.assertIs(self.seq(1, 30, 59, status='missing'), False)
+
+
+class C6Close(unittest.TestCase):
+    J = [{'Date': '1151228', 'Code': '2303', 'ClosingPrice': '100.00'}]
+
+    def go(self, last='13:30', j=None, **k):
+        r = raw(src=ts('13:30'), cover=[]) | {'m1': [[int(ts('09:00')), 1, 1, 1, 1, 1], [int(ts(last)), 100, 100, 100, 100, 5]]} | k
+        def fetch(u):
+            if j == 'err': raise ab.CertError('openapi.twse.com.tw', ab.NO_SKI)
+            return self.J if j is None else j
+        return stage1.close_rows({'2303': r}, fetch)
+
+    def test_rules(self):
+        r = self.go(); self.assertIs(r[0][0], True); self.assertIn('13:30', r[0][1]); self.assertNotIn('100', str(r))
+        self.assertIs(self.go('14:30')[0][0], False); self.assertIn('14:30', self.go('14:30')[0][1]); self.assertIs(self.go('13:25')[0][0], False)
+        self.assertIs(self.go(j=[dict(self.J[0], ClosingPrice='99')])[0][0], False)
+        for j in ([], [dict(self.J[0], Date='1151225')], [dict(self.J[0], ClosingPrice='--')], [{'Code': '2303'}]): self.assertIsNone(self.go(j=j)[0][0])
+        r = self.go(j='err'); self.assertIsNone(r[0][0]); self.assertIn('憑證', r[1][1])                      # 嚴格憑證失敗就是未驗，不放寬
+        self.assertEqual(self.go(source_ts=ts('10:00'))[0][0], stage1.INFO)
 
 
 class B2Holiday(unittest.TestCase):
@@ -135,8 +170,10 @@ class B456(F.Stage2Prep):
         with mock.patch.object(stage2_prep, 'simulate', side_effect=AssertionError('不該執行')):
             for s in ('沒有給指紋', '0' * 12, stage2_prep.sha(d)[:4]): self.assertTrue([x for ok, x in stage2_prep.rehearse(d, os.path.join(self.tmp, 'b'), s) if ok is False and '指紋' in x], s)
 
-    def test_reviewed_shape_ignores_comments_only(self):
-        a = 'def f(x):\n    return x\n'; self.assertEqual(stage2_prep.shape(a), stage2_prep.shape(a.replace('return x', 'return x   # 註解'))); self.assertNotEqual(stage2_prep.shape(a), stage2_prep.shape(a.replace('return x', 'return x + 1')))
+    def test_reviewed_shape_is_plain_text(self):
+        """各版 Python 都要算出同一個值，所以寫死一個已知答案，不只比前後相同。"""
+        a = "def f(x=1, *, y='字'):\n    return x, y\n"; self.assertEqual(stage2_prep.shape(a), '25973fa9e16c')
+        self.assertEqual(stage2_prep.shape(a), stage2_prep.shape(a.replace('\n', '  \r\n'))); self.assertNotEqual(stage2_prep.shape(a), stage2_prep.shape(a.replace('x, y', 'y, x')))
 
     def test_strict_flag_is_explicit(self):
         def old(*a, **k): c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); c.verify_flags &= ~ssl.VERIFY_X509_STRICT; return c       # 模擬預設不嚴格的 Python

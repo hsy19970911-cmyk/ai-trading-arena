@@ -87,7 +87,7 @@ class Base(unittest.TestCase):
                         github=dict(repo='o/r', branch='b', mode='test'),
                         ais={'gemini': dict(mode='api', model='m'), 'gpt': dict(mode='inbox', model='m'),
                              'claude': dict(mode='inbox', model='m'), 'muse': dict(mode='inbox', model='m')},
-                        settle=dict(fill='close', target='T1', rules_confirmed=True, margin=dict(day=str(DAY), TMF=None),
+                        settle=dict(fill='close', target='T1', rules_confirmed=True, close_bar='13:30', margin=dict(day=str(DAY), TMF=None),
                                     opening=dict(day=str(DAY), ais={a: dict(stock=100000, future=140000, out=False) for a in ab.AIS}), balances=dict(stock=100000, future=140000)))
 
 

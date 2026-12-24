@@ -49,6 +49,7 @@
   "fill": "next_open",
   "target": "T1",
   "rules_confirmed": false,
+  "close_bar": null,
   "margin": {
    "day": null,
    "TMF": null,

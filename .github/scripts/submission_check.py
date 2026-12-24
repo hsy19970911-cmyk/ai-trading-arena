@@ -53,12 +53,13 @@ def version_of(text):
     num = lambda c: '一二三四五'.find(c) + 1 or int(c)
     main, rest = num(m[1]), m[2]
     for x in re.finditer(r'第\s*([一二三四五\d])\s*版|(?<![A-Za-z])[vV]\s*(\d)(?!\d)|(?<![\d第])([一二三四五\d])\s*版|(?<!\d)[/／、,，&＆+＋~～及和與跟或至到-]\s*([一二12１２])(?=\s*(?:$|[)）/／、，]))', rest):
-        if num(next(g for g in x.groups() if g)) == main:
+        other = num(next(g for g in x.groups() if g))
+        if other == main:
             continue
-        # 提到另一版：只有第二版說明自己是在修正第一版，才不算模糊
+        # 提到另一版：只有第二版說明自己是在修正第一版，才不算模糊；其他版次（第三版等）一律拒絕
         before = re.search(r'(修正|修改|更新|取代|調整|沿用|延續|參考|依據|根據|原)了?\s*$', rest[:x.start()])
         after = re.match(r'\s*的?\s*(作廢|取消|失效|修正|修改|更新|調整)', rest[x.end():])
-        if main != 2 or not (before or after) or not re.search('第|版', x[0]):
+        if (main, other) != (2, 1) or not (before or after) or not re.search('第|版', x[0]):
             return None
     return main
 
