@@ -1,0 +1,63 @@
+name: Gemini approved isolated retry after zero-call UTF8 preflight failure
+# Same single user-approved budget. Prior run 52366942066 failed reading 題目.md before any Gemini call; zero calls used. One branch-specific push only.
+# Neither a schedule nor production. Historical simulated time, no actual market data.
+on:
+  push:
+    branches: ['dot/gemini-autosubmit-fix-20261229']
+    paths: ['.github/workflows/gemini-one-time-isolated-20261229-r2.yml']
+permissions:
+  contents: write
+concurrency:
+  group: gemini-approved-isolated-20261229-0316
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Verify exact reviewed script and tests before any real call
+        run: |
+          set -euo pipefail
+          echo 'b5b71abebd2d45abf4b1f09a3c9ece65efe07b57f0d78b6a175c3ad3ef4b537c  .github/scripts/gemini_submit.py' | sha256sum -c -
+          echo 'c19bd864a8d877edcf86a1a29c1bc38834efb0f179c5fbf75b1fa8f884d844ca  .github/scripts/test_gemini_submit.py' | sha256sum -c -
+          echo 'edf65ee2863938e4b19b4a09450cbcf10195f0442db1b4f1a51bf879db68f158  .github/scripts/test_gemini_safety.py' | sha256sum -c -
+          python3 -m pip install -q pytest==8.4.2
+          python3 -B -m pytest -q -p no:cacheprovider .github/scripts/test_gemini_submit.py .github/scripts/test_gemini_safety.py
+      - name: Invoke Gemini and verify BOTH isolated receipts (maximum 6 calls)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          GEMINI_ISOLATED_LIVE_ENABLED: 'true'
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import os, sys
+          sys.path.insert(0, '.github/scripts')
+          import gemini_submit as G
+          assert os.environ.get('REPOSITORY') == 'hsy19970911-cmyk/ai-trading-arena'
+          if not os.environ.get('GEMINI_API_KEY', '').strip():
+              raise SystemExit('BLOCKED: existing GEMINI_API_KEY missing; no calls')
+          assert G.MAX_CALLS == 3
+          # No Fugle/TAIFEX calls, no market prices, no contestant's current-day
+          # plan. The historical simulated date prevents an official submission.
+          G.taifex_daily = lambda today, prev: ('隔離測試、沒有真實行情：待確認', None)
+          G.stock_info = lambda code, today, edition: None
+          G.PROMPT_RULES += ('\n重要：本次是歷史日期的隔離交卷機制測試，不是交易計畫，沒有真實行情，不得提出任何交易單或價格。'
+                             '若詢問候選股票只輸出 NONE。正式格式中台指期規則、個股期、現股當沖三段只保留空標題，'
+                             '昨收資料寫「隔離測試，行情待確認」，參考昨天寫無。第二版頂部新增修改紀錄（全部保留），'
+                             '仍三段空標題且和第一版逐字一致。日期及版本遵守程式指定的模擬時間。')
+          test_id = 'dot-approved-20261229-0316'
+          for edition, now in ((1, '2026-12-28T08:10'), (2, '2026-12-28T09:20')):
+              print(f'ISOLATED HISTORICAL edition {edition}', flush=True)
+              rc = G.main(['--edition', str(edition), '--mode', 'isolated', '--test-id', test_id, '--now', now])
+              if rc:
+                  # Includes HTTP 429 and any uncertainty; no second call batch.
+                  raise SystemExit(rc)
+          print('PASS BOTH isolated write/readback receipts; not official submission', flush=True)
+          PY

@@ -14,6 +14,7 @@ import argparse, base64, json, math, os, re, sys
 from datetime import date, datetime, timedelta, timezone
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 
 TW = timezone(timedelta(hours=8))
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -332,7 +333,7 @@ class GitHub:
 
     def get(self, path):
         try:
-            _, d = http_json(f'https://api.github.com/repos/{self.repo}/contents/{path}?ref={self.branch}', self.h)
+            _, d = http_json(f"https://api.github.com/repos/{self.repo}/contents/{quote(path, safe='/')}?ref={quote(self.branch, safe='')}", self.h)
             return base64.b64decode(d['content']).decode('utf-8'), d['sha']
         except HTTPError as e:
             if e.code == 404:
@@ -344,7 +345,7 @@ class GitHub:
         if sha:
             p['sha'] = sha
         try:
-            st, d = http_json(f'https://api.github.com/repos/{self.repo}/contents/{path}', self.h, p, 'PUT')
+            st, d = http_json(f"https://api.github.com/repos/{self.repo}/contents/{quote(path, safe='/')}", self.h, p, 'PUT')
         except HTTPError as e:
             raise Refuse(f'GitHub 寫入失敗 HTTP {e.code}' + ('（檔案已被別人改過或已存在，不覆蓋）' if e.code in (409, 422) else ''))
         except (URLError, TimeoutError, OSError, ValueError) as e:

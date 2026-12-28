@@ -86,6 +86,19 @@ class Safety(unittest.TestCase):
         self.assertEqual([x[0] for x in gh.puts],[P,P])
     def test_23_holiday(self):
         self.assertFalse(G.is_trading_day(date(2026,12,25)))
+    def test_26_utf8_github_rule_path_ascii(self):
+        seen=[]
+        def fake(url,*args,**kwargs):
+            from urllib.request import Request
+            seen.append(Request(url).selector.encode('ascii').decode())
+            return 200, {'content':'b2s=', 'sha':'abc'}
+        with patch.object(G,'http_json',side_effect=fake):
+            self.assertEqual(G.GitHub('fake','fake',branch='branch/name').get('題目.md'),('ok','abc'))
+            self.assertEqual(G.GitHub('fake','fake').get('2026-12-24/成績與檢討.md'),('ok','abc'))
+        self.assertIn('%E9%A1%8C%E7%9B%AE.md?ref=branch%2Fname',seen[0])
+        self.assertIn('/2026-12-24/',seen[1])
+        self.assertNotIn('成績',seen[1])
+
     def test_25_transport_uncertainty_refused(self):
         with patch.object(G,'http_json',side_effect=G.URLError('offline')):
             with self.assertRaisesRegex(G.Refuse,'結果未知'):
