@@ -1,0 +1,76 @@
+name: Gemini 自動交卷（待主辦人批准）
+
+# 主辦人批准前：只能手動執行（workflow_dispatch），預設寫隔離路徑 test/gemini-autosubmit/<run>/。
+# 正式模式（寫 YYYY-MM-DD/gemini.md）另外要求 repo 變數 GEMINI_AUTOSUBMIT_ENABLED = true，由主辦人設定。
+# 批准後若要排程，再加上（UTC）：第一版 '5 0 * * 1-5'（台北 08:05）、第二版 '17 1 * * 1-5'（台北 09:17）。
+# 舊的 trading-plan.yml 不使用、不啟用。
+
+on:
+  workflow_dispatch:
+    inputs:
+      edition:
+        description: '版本（1＝第一版 08:00–08:30；2＝第二版 09:15–09:30）'
+        required: true
+        type: choice
+        options: ['1', '2']
+      mode:
+        description: 'isolated＝隔離測試路徑；production＝正式（需主辦人開啟 GEMINI_AUTOSUBMIT_ENABLED）'
+        required: true
+        default: isolated
+        type: choice
+        options: [isolated, production]
+      now:
+        description: '只限 isolated：模擬台北時間，例如 2026-12-28T08:10（留空＝現在）'
+        required: false
+        default: ''
+      ignore_window:
+        description: '只限 isolated：略過時間窗檢查'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gemini-autosubmit
+  cancel-in-progress: false
+
+jobs:
+  submit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/scripts
+          sparse-checkout-cone-mode: false
+      - name: 離線測試（不通過就不交卷）
+        run: |
+          python3 -m pip install -q pytest
+          python3 -m pytest .github/scripts/test_gemini_submit.py -q -p no:cacheprovider
+      - name: 正式模式開關
+        if: ${{ inputs.mode == 'production' && vars.GEMINI_AUTOSUBMIT_ENABLED != 'true' }}
+        run: |
+          echo "正式模式尚未由主辦人開啟（repo 變數 GEMINI_AUTOSUBMIT_ENABLED 不是 true），不交卷。"
+          exit 1
+      - name: 交卷
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          FUGLE_API_KEY: ${{ secrets.FUGLE_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          EDITION: ${{ inputs.edition }}
+          MODE: ${{ inputs.mode }}
+          NOW_IN: ${{ inputs.now }}
+          IGNORE_WINDOW: ${{ inputs.ignore_window }}
+        run: |
+          set -o pipefail
+          ARGS=(--edition "$EDITION" --mode "$MODE")
+          if [ "$MODE" = "isolated" ]; then
+            [ -n "$NOW_IN" ] && ARGS+=(--now "$NOW_IN")
+            [ "$IGNORE_WINDOW" = "true" ] && ARGS+=(--ignore-window)
+          fi
+          python3 .github/scripts/gemini_submit.py "${ARGS[@]}"
