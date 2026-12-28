@@ -157,13 +157,13 @@ def test_submit_v1_create_only_and_v2_cas():
     assert r['committed_tw'] == '2026-12-28 08:10:05' and len(gh.commits) == 1
     with pytest.raises(G.Refuse):
         G.submit(gh, '2026-12-28/gemini.md', plan(), 1, now)                    # 第一版不覆蓋
-    r2 = G.submit(gh, '2026-12-28/gemini.md', plan('第二版'), 2, now)
+    r2 = G.submit(gh, '2026-12-28/gemini.md', '修改紀錄:\n全部保留\n'+plan('第二版'), 2, datetime(2026,12,28,9,20,tzinfo=TW), expected_sha=gh.get('2026-12-28/gemini.md')[1])
     assert r2['commit'] != r['commit'] and len(gh.commits) == 2                  # 第一版留在歷史
 
 
 def test_submit_readback_mismatch_refused():
-    with pytest.raises(G.Refuse):
-        G.submit(FakeGH(tamper=True), 'p.md', plan(), 1, datetime(2026, 12, 28, 8, 10, tzinfo=TW))
+    result = G.submit(FakeGH(tamper=True), 'p.md', plan(), 1, datetime(2026, 12, 28, 8, 10, tzinfo=TW))
+    assert result['result'] == 'written_unverified' and result['commit']
 
 
 # ---------------- 端到端（假 Gemini、假行情） ----------------
@@ -211,10 +211,11 @@ def test_build_refuses_non_trading_day_and_window(offline):
 def test_build_v2_reads_own_v1_and_protects(offline):
     gh = FakeGH({'題目.md': '題目', '2026-12-28/gemini.md': plan()})
     v2 = '修改紀錄:\n- 2603 / 修改 / x\n' + plan('第二版').replace('停損: 199', '停損: 190')
-    answers = iter(['2603', v2])
+    clean = '修改紀錄:\n- 全部交易區段 / 保留 / 保守\n' + plan('第二版')
+    answers = iter(['2603', v2, clean])
     gem = G.Gemini(caller=lambda p: next(answers))
     text, meta = G.build(Args(2), datetime(2026, 12, 28, 9, 20, tzinfo=TW), gem, gh, reader(gh))
-    assert '停損: 199' in text and any('2603' in k for k in meta['kept_from_v1'])
+    assert '停損: 199' in text and meta['kept_from_v1'] == ['全部交易區段原文保留'] and gem.calls == 3
     assert set(gh.reads) <= {'題目.md', '2026-12-24/成績與檢討.md', '2026-12-28/gemini.md'}
 
 

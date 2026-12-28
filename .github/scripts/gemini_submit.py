@@ -10,7 +10,7 @@
 用法：python gemini_submit.py --edition 1|2 [--mode isolated|production] [--now 2026-12-28T08:10] [--dry-run]
 環境變數：GEMINI_API_KEY、FUGLE_API_KEY（可無）、GH_TOKEN、REPOSITORY、RUN_ID、GITHUB_STEP_SUMMARY（可無）
 """
-import argparse, base64, json, os, re, sys
+import argparse, base64, json, math, os, re, sys
 from datetime import date, datetime, timedelta, timezone
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.error import HTTPError, URLError
@@ -18,6 +18,7 @@ from urllib.error import HTTPError, URLError
 TW = timezone(timedelta(hours=8))
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODEL = 'gemini-3.5-flash-lite'                 # 沿用既有測試通過的免費模型；不開搜尋工具（可能另計費）
+WRITE_GUARD_SECONDS = 45
 MAX_CALLS = 3                                   # 每次執行最多呼叫 Gemini 次數（候選＋計畫＋一次重試）
 WINDOWS = {1: ((8, 0), (8, 30)), 2: ((9, 15), (9, 30))}
 BANNED = {'2330', '2454', '2317', '2308', '3711'}
@@ -49,10 +50,11 @@ def http_json(url, headers=None, payload=None, method=None, timeout=40):
 def holidays():
     out = set()
     for f in ('holidays_tw_2026.txt', 'closures_tw_2026.txt', 'holidays_tw_2027.txt'):
-        for line in open(os.path.join(HERE, 'gemini_calendar', f), encoding='utf-8'):
-            line = line.split('#')[0].strip()
-            if line:
-                out.add(datetime.strptime(line.replace('-', '')[:8], '%Y%m%d').date())
+        with open(os.path.join(HERE, 'gemini_calendar', f), encoding='utf-8') as source:
+            for line in source:
+                line = line.split('#')[0].strip()
+                if line:
+                    out.add(datetime.strptime(line.replace('-', '')[:8], '%Y%m%d').date())
     return out
 
 
@@ -101,7 +103,7 @@ def taifex_daily(today, prev):
     near = min({m for _, m, _, _ in rows})
     out = []
     for d, m, s, last in sorted(rows):
-        if m == near and d >= prev:
+        if m == near and prev <= d <= today and math.isfinite(last) and last > 0:
             out.append(f'台指期 {m} {s}（交易日 {d}）收 {last:g}')
     if not out:
         latest = max(d for d, *_ in rows)
@@ -124,8 +126,8 @@ def stock_info(code, today, edition):
             return None
         qd = datetime.strptime(q['date'], '%Y-%m-%d').date()
         info = dict(code=code, name=q.get('name', ''), prev_close=q['previousClose'], quote_date=str(qd))
-        if qd != today:
-            info['note'] = f'報價日期 {qd} 不是今天，昨收以 previousClose 為準，盤中資料不採用'
+        if qd != today or not math.isfinite(info['prev_close']):
+            return None  # previousClose on stale day is not today's previous close
         if edition == 2 and qd == today:
             c = fugle(f'candles/{code}?timeframe=5')
             bars = []
@@ -268,6 +270,26 @@ def validate(text, today, edition, prev_close):
         bad.append('沒有任何可驗證行情卻沒寫「待確認」')
     return bad
 
+def plan_identity(text, day, edition):
+    if not isinstance(text, str):
+        return False
+    for key, want in (('版本', '第一版' if edition == 1 else '第二版'), ('日期', str(day)), ('AI', 'Gemini')):
+        matches = re.findall(rf'(?m)^{key}[:：]\s*([^\r\n]+)$', text)
+        if len(matches) != 1 or matches[0].strip() != want:
+            return False
+    return True
+
+
+def trade_sections_text(text):
+    # Preserve complete raw section bodies, including multiline text and blank lines.
+    # Refuse absent, repeated or reordered headings instead of treating missing orders as empty.
+    names = ('台指期規則', '個股期', '現股當沖')
+    matches = list(re.finditer(r'(?m)^(台指期規則|個股期|現股當沖)[:：][^\r\n]*$', text))
+    if [m.group(1) for m in matches] != list(names):
+        raise Refuse('交易區段缺少、重複或順序不符')
+    return tuple(text[m.start():matches[i+1].start() if i+1<len(matches) else len(text)].strip()
+                 for i,m in enumerate(matches))
+
 
 # ---------------- 第二版：已觸發保護 ----------------
 def times_in(s):
@@ -325,21 +347,85 @@ class GitHub:
             st, d = http_json(f'https://api.github.com/repos/{self.repo}/contents/{path}', self.h, p, 'PUT')
         except HTTPError as e:
             raise Refuse(f'GitHub 寫入失敗 HTTP {e.code}' + ('（檔案已被別人改過或已存在，不覆蓋）' if e.code in (409, 422) else ''))
-        return d['commit']['sha'], d['content']['sha'], d['commit'].get('committer', {}).get('date')
+        except (URLError, TimeoutError, OSError, ValueError) as e:
+            raise Refuse('GitHub 寫入結果未知，禁止自動重試；先核對該選手路徑與 commit') from e
+        try:
+            if st not in (200,201):
+                raise ValueError('unexpected HTTP status')
+            return d['commit']['sha'], d['content']['sha'], d['commit'].get('committer', {}).get('date')
+        except (KeyError, TypeError, ValueError, AttributeError) as e:
+            raise Refuse('GitHub 寫入回執不完整，禁止自動重試；先核對 commit') from e
 
 
-def submit(gh, path, body, edition, now):
-    """第一版：只新建（已存在就不交）。第二版：以目前檔案的 sha 做條件更新；不存在就新建。之後回讀核對。"""
-    old, old_sha = gh.get(path)
-    if edition == 1 and old is not None:
-        raise Refuse(f'{path} 已存在（可能是手動備援），第一版不覆蓋')
-    msg = f'Gemini 自動交卷 第{"一" if edition == 1 else "二"}版 {now:%Y-%m-%d %H:%M} 台北'
-    commit, blob, when = gh.put(path, body, msg, old_sha if edition == 2 else None)
-    back, back_sha = gh.get(path)
-    if back != body or back_sha != blob:
-        raise Refuse(f'回讀內容不符（commit {commit}），請手動檢查')
-    t = datetime.fromisoformat(when.replace('Z', '+00:00')).astimezone(TW) if when else None
-    return dict(path=path, commit=commit, blob=blob, committed_tw=t.strftime('%Y-%m-%d %H:%M:%S') if t else '待確認')
+def _write_time(started, edition, clock, production, ignore_window=False):
+    fresh = clock() if clock else started
+    if fresh.tzinfo is None:
+        raise Refuse('寫入時鐘沒有時區')
+    fresh = fresh.astimezone(TW)
+    if fresh.date() != started.date():
+        raise Refuse('生成期間日期已改變，不交卷')
+    if production or not ignore_window:
+        check_window(fresh, edition)
+    if production:
+        (h, m) = WINDOWS[edition][1]
+        deadline = fresh.replace(hour=h, minute=m, second=0, microsecond=0)
+        if (deadline - fresh).total_seconds() < WRITE_GUARD_SECONDS:
+            raise Refuse('距截止不足45秒，防止網路延遲造成逾時，不交卷')
+    return fresh
+
+
+def frozen_first(gh, path, edition, day):
+    old, sha = gh.get(path)
+    if edition == 1:
+        if old is not None or sha is not None:
+            raise Refuse('第一版已存在，不覆蓋')
+        return None, None
+    if not old or not sha or not plan_identity(old, day, 1):
+        raise Refuse('第二版必須有可核實的同日 Gemini 第一版；缺交、已是第二版或不符者一律拒絕')
+    trade_sections_text(old)  # no missing/ambiguous blocks
+    return old, sha
+
+
+def submit(gh, path, body, edition, now, *, expected_sha=None, clock=None, production=False, ignore_window=False):
+    if production and clock is None:
+        raise Refuse('production 必須使用真實時鐘')
+    if not plan_identity(body, now.date(), edition):
+        raise Refuse('提交原文日期、版本或 AI 不符')
+    old, old_sha = frozen_first(gh, path, edition, now.date())
+    if edition == 2:
+        if not expected_sha or old_sha != expected_sha:
+            raise Refuse('第一版自生成起已改變，拒絕覆蓋')
+        if trade_sections_text(old) != trade_sections_text(body):
+            raise Refuse('第二版保守閘門：僅允許原交易區段完全不變，拒絕覆蓋')
+    current = _write_time(now, edition, clock, production, ignore_window)
+    msg = f'Gemini 自動交卷 第{"一" if edition == 1 else "二"}版 {current:%Y-%m-%d %H:%M} 台北'
+    commit, blob, when = gh.put(path, body, msg, expected_sha if edition == 2 else None)
+    # A successful PUT is an irreversible fact; never report it as unwritten if readback/time fails.
+    result = dict(path=path, commit=commit, blob=blob, committed_tw='待確認', result='written_unverified')
+    try:
+        back, back_sha = gh.get(path)
+        if back != body or back_sha != blob:
+            result['reason'] = '寫入已發生，但回讀不一致；勿重試或覆蓋'
+            return result
+        t = datetime.fromisoformat(when.replace('Z', '+00:00')).astimezone(TW) if when else None
+        if t is None or not when or not datetime.fromisoformat(when.replace('Z', '+00:00')).tzinfo:
+            result['reason'] = '寫入已發生，但無可信 commit 時間'
+            return result
+        result['committed_tw'] = t.strftime('%Y-%m-%d %H:%M:%S')
+        if production:
+            if t.date() != now.date() or t < current - timedelta(seconds=5):
+                result['reason'] = '實際 commit 日期或時間早於本次提交不符，主辦人裁定'
+                return result
+            try:
+                check_window(t, edition)
+            except Refuse:
+                result['reason'] = '實際 commit 超出時間窗，主辦人裁定；不得重試、補寫或回填'
+                return result
+        result['result'] = 'submitted' if production else 'isolated_verified'
+        return result
+    except (HTTPError, URLError, TimeoutError, OSError, Refuse, ValueError, TypeError, AttributeError, KeyError) as exc:
+        result['reason'] = '寫入已發生，讀回或時間檢查失敗；主辦人核對，不重試'
+        return result
 
 
 # ---------------- 主流程 ----------------
@@ -376,12 +462,19 @@ def build(args, now, gem, gh, readfile):
     v1 = None
     if args.edition == 2:
         v1 = readfile(args.path)
-        extra += f'\n\n你今天的第一版（題目第三節：已觸發的單不能改，只能修改或刪除還沒觸發的單或新增）：\n{v1 or "（沒有第一版）"}'
+        if not plan_identity(v1, today, 1):
+            raise Refuse('缺同日第一版，或已交第二版；不呼叫 Gemini、不交卷')
+        trade_sections_text(v1)
+        extra += f'\n\n你今天的第一版：\n{v1}\n本階段只驗保守第二版：由你自行寫修改紀錄與更新行情備註，三個交易區段逐字原樣保留，不新增、刪除或改動任何交易單。'
     # 第一步：候選股票（只要代號），再查真實昨收
     cand = gem.ask(PROMPT_RULES.format(rules=rules, today=today, now=f'{now:%H:%M}', prev=prev, data='\n'.join(data), extra=extra,
                                        ver='第一版' if args.edition == 1 else '第二版') +
                    '\n\n先不要寫計畫。只列出你想考慮的個股（最多 10 檔，有個股期才可做股期；禁止市值前 5 名），每行一個 4 位數代號，不要其他文字；不考慮個股就輸出 NONE。')
     codes = [c for c in dict.fromkeys(re.findall(r'(?<!\d)(\d{4})(?!\d)', cand)) if c not in BANNED][:10]
+    if v1:
+        # Existing V1 symbols take priority for market data. Never re-price an old order.
+        old_codes = [o.get('代號', '') for k in ('個股期', '現股當沖') for o in sections(v1)[k]]
+        codes = list(dict.fromkeys([c for c in old_codes if re.fullmatch(r'\d{4}', c) and c not in BANNED] + codes))[:10]
     prev_close = {}
     for c in codes:
         info = stock_info(c, today, args.edition)
@@ -400,9 +493,18 @@ def build(args, now, gem, gh, readfile):
         prompt = base if attempt == 0 else base + '\n\n上一次輸出有這些問題，請整份重寫修正：\n- ' + '\n- '.join(problems)
         text = strip_fence(gem.ask(prompt))
         keep = []
-        if args.edition == 2 and v1:
-            text, keep = protect_v2(v1, text, now)
         problems = validate(text, today, args.edition, prev_close)
+        if not plan_identity(text, today, args.edition):
+            problems.append('日期、版本、AI 必須唯一且完全正確')
+        try:
+            sections_raw = trade_sections_text(text)
+            if v1:
+                if sections_raw != trade_sections_text(v1):
+                    problems.append('三個交易區段必須逐字保留第一版，不能新增、刪除或修改任何交易')
+                else:
+                    keep = ['全部交易區段原文保留']
+        except Refuse as exc:
+            problems.append(str(exc))
         if not problems:
             return text, dict(prev=str(prev), codes=codes, prev_close=prev_close, kept_from_v1=keep, gemini_calls=gem.calls)
     raise Refuse('Gemini 計畫兩次都沒通過格式檢查，不交卷（請用手動備援）：' + '；'.join(problems[:8]))
@@ -413,31 +515,50 @@ def main(argv=None):
     ap.add_argument('--edition', type=int, choices=(1, 2), required=True)
     ap.add_argument('--mode', choices=('isolated', 'production'), default='isolated')
     ap.add_argument('--now', help='只限 isolated：模擬時間 2026-12-28T08:10')
+    ap.add_argument('--test-id', help='只限 isolated：兩版共用、明確指定的隔離批次 ID')
     ap.add_argument('--ignore-window', action='store_true', help='只限 isolated：不檢查時間窗')
     ap.add_argument('--dry-run', action='store_true', help='不寫 GitHub，只印出計畫')
     a = ap.parse_args(argv)
-    if a.mode == 'production' and (a.now or a.ignore_window):
-        raise SystemExit('production 不可以模擬時間或略過時間窗')
-    now = datetime.fromisoformat(a.now).replace(tzinfo=TW) if a.now else datetime.now(TW)
-    run = os.environ.get('RUN_ID', 'local')
-    a.path = f'{now:%Y-%m-%d}/gemini.md' if a.mode == 'production' else f'test/gemini-autosubmit/{run}/{now:%Y-%m-%d}/gemini.md'
+    if a.mode == 'production' and (a.now or a.ignore_window or a.test_id):
+        raise SystemExit('production 不可以模擬時間或略過時間窗或用測試 ID')
+    if a.mode == 'isolated' and not re.fullmatch(r'[A-Za-z0-9_-]{1,48}', a.test_id or ''):
+        raise SystemExit('isolated 兩版必須明確指定同一 test-id，不可自動使用不同 run_id')
+    gate = 'GEMINI_AUTOSUBMIT_ENABLED' if a.mode == 'production' else 'GEMINI_ISOLATED_LIVE_ENABLED'
+    if os.environ.get(gate, '').lower() != 'true':
+        raise SystemExit(f'{gate} 未明確啟用；不呼叫模型、不寫 GitHub')
+    if a.now:
+        fake = datetime.fromisoformat(a.now)
+        fake = fake.replace(tzinfo=TW) if fake.tzinfo is None else fake.astimezone(TW)
+        clock = lambda: fake
+    else:
+        clock = lambda: datetime.now(TW)
+    now = clock()
+    a.path = f'{now:%Y-%m-%d}/gemini.md' if a.mode == 'production' else f'test/gemini-autosubmit/{a.test_id}/{now:%Y-%m-%d}/gemini.md'
     repo, token = os.environ.get('REPOSITORY', ''), os.environ.get('GH_TOKEN', '')
-    gh = GitHub(repo, token) if repo and token else None
+    if repo != 'hsy19970911-cmyk/ai-trading-arena' or not token:
+        raise SystemExit('缺合法 repository 或 GitHub token，不呼叫 Gemini')
+    gh = GitHub(repo, token)
+    frozen_body = None
 
     def readfile(p):
-        if gh:
-            return gh.get(p)[0]
-        return open(p, encoding='utf-8').read() if os.path.exists(p) else None
+        if a.edition == 2 and p == a.path:
+            return frozen_body
+        return gh.get(p)[0]
 
     report = dict(edition=a.edition, mode=a.mode, now_tw=f'{now:%Y-%m-%d %H:%M:%S}', path=a.path)
     try:
+        if not is_trading_day(now.date()):
+            raise Refuse('非交易日不交卷')
+        _write_time(now, a.edition, clock, a.mode == 'production', a.ignore_window)
+        frozen_body, frozen_sha = frozen_first(gh, a.path, a.edition, now.date())
         text, meta = build(a, now, Gemini(), gh, readfile)
         report.update(meta)
         if a.dry_run or not gh:
             report['result'] = 'dry-run（未寫入）'; print(text)
         else:
-            report.update(submit(gh, a.path, text, a.edition, now)); report['result'] = 'submitted'
-        code = 0
+            report.update(submit(gh, a.path, text, a.edition, now, expected_sha=frozen_sha,
+                                 clock=clock, production=a.mode == 'production', ignore_window=a.ignore_window))
+        code = 3 if report.get('result') == 'written_unverified' else 0
     except Refuse as e:
         report['result'] = 'refused'; report['reason'] = str(e); code = 2
     out = json.dumps(report, ensure_ascii=False, indent=1)
