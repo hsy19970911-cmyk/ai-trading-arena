@@ -22,3 +22,6 @@
 
 ## 12/29 03:07 主辦人確認：當日交卷備援
 主辦人批准 Dot 作為機械代存者：Claude、Muse、Gemini 各自生成、且由主辦人實際提供的完整原文才能在正確交卷時間窗原封不動代存各自檔案。第一版只新建，第二版以第一版為基礎使用 SHA 條件更新，已交同版不可覆蓋，並行改動立即停。提交後核對真實 commit 時間、SHA、完整內容回讀；不代寫策略、不補造或提前提交、不更改規則、不啟用尚未驗收的自動流程。若未提供原文，仍只監測與提醒。
+
+## 03:15 Gemini 候選修正與 CI 驗收
+主辦人此次另行批准 Dot 修 Gemini 候選（不開正式、無付費呼叫）。獨立分支 `dot/gemini-autosubmit-fix-20261229` 程式 commit `3a39c1d356aa3e3ed6cfb382d1cfd2a7ee92af6c`；local 55 tests passed。候選分支限定、只讀無模型／行情 API／秘密的標準公開 GitHub Actions runner run [52366466212](https://github.com/hsy19970911-cmyk/ai-trading-arena/actions/runs/52366466212) 實際 success（55 pytest、25 unittest，三檔 SHA 與本機一致）。修正 final submit 時窗、45秒截止保護、相同 test-id、第一版凍結 SHA、缺／重複第二版拒絕、已寫入回讀與時間異常不冒稱成功；第二版先只允許原交易區段逐字不變。main 舊流程未變、正式與隔離真實 API 呼叫均未啟用。接下來須主辦人確認現有金鑰免費階層、另核准有限隔離真實 API，然後再決定正式啟用與可靠定時觸發，今日原文備援有效。
