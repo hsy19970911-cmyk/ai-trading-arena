@@ -1,0 +1,40 @@
+name: Gemini 2026-12-29 one-day production pilot
+# Owner specifically approved both windows. No cron and no main push trigger.
+on:
+  push:
+    branches: ['dot/gemini-autosubmit-fix-20261229']
+    paths:
+      - 'docs/management/gemini-pilot-trigger/20261229-v1.txt'
+      - 'docs/management/gemini-pilot-trigger/20261229-v2.txt'
+permissions:
+  contents: write
+concurrency:
+  group: gemini-20261229-production-pilot
+  cancel-in-progress: false
+jobs:
+  submit:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            docs/management/gemini-pilot-trigger
+      - name: Check approved core and previous offline tests
+        run: |
+          set -euo pipefail
+          echo 'b5b71abebd2d45abf4b1f09a3c9ece65efe07b57f0d78b6a175c3ad3ef4b537c  .github/scripts/gemini_submit.py' | sha256sum -c -
+          echo '5da33b19f9455b34ba90f30206f6f245975bfd22a58f22738562970e25017a65  .github/scripts/gemini_pilot_20261229.py' | sha256sum -c -
+          echo '7c73b409c483cf7eb6aaf29fa787a0c2b0488174e253bcee0e39a1352809cbbd  .github/scripts/test_gemini_pilot_20261229.py' | sha256sum -c -
+          python3 -B .github/scripts/test_gemini_safety.py
+          python3 -B .github/scripts/test_gemini_pilot_20261229.py
+      - name: One authorized Gemini actual submission
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          GEMINI_AUTOSUBMIT_ENABLED: 'true'
+        run: python3 -B .github/scripts/gemini_pilot_20261229.py
