@@ -1,0 +1,24 @@
+name: Gemini candidate offline verification
+# Only the temporary candidate branch. No schedule, secrets, API calls, or writes.
+on:
+  push:
+    branches: ['dot/gemini-autosubmit-fix-20261229']
+    paths: ['.github/workflows/gemini-candidate-offline.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Run offline tests only
+        run: |
+          python3 -m pip install -q pytest==8.4.2
+          python3 -B -m pytest -q -p no:cacheprovider .github/scripts/test_gemini_submit.py .github/scripts/test_gemini_safety.py
+          python3 -B .github/scripts/test_gemini_safety.py
+      - name: Fingerprint tested candidate
+        run: sha256sum .github/scripts/gemini_submit.py .github/scripts/test_gemini_submit.py .github/scripts/test_gemini_safety.py
