@@ -25,3 +25,6 @@
 
 ## 03:15 Gemini 候選修正與 CI 驗收
 主辦人此次另行批准 Dot 修 Gemini 候選（不開正式、無付費呼叫）。獨立分支 `dot/gemini-autosubmit-fix-20261229` 程式 commit `3a39c1d356aa3e3ed6cfb382d1cfd2a7ee92af6c`；local 55 tests passed。候選分支限定、只讀無模型／行情 API／秘密的標準公開 GitHub Actions runner run [52366466212](https://github.com/hsy19970911-cmyk/ai-trading-arena/actions/runs/52366466212) 實際 success（55 pytest、25 unittest，三檔 SHA 與本機一致）。修正 final submit 時窗、45秒截止保護、相同 test-id、第一版凍結 SHA、缺／重複第二版拒絕、已寫入回讀與時間異常不冒稱成功；第二版先只允許原交易區段逐字不變。main 舊流程未變、正式與隔離真實 API 呼叫均未啟用。接下來須主辦人確認現有金鑰免費階層、另核准有限隔離真實 API，然後再決定正式啟用與可靠定時觸發，今日原文備援有效。
+
+## 03:20 真實 Gemini 兩版驗收完成
+已依主辦人確認的免費金鑰於隔離路徑完成真實 Gemini 兩版（歷史模擬12/28、無交易單）。第一次測試 run 52366942066 因中文路徑編碼中止於 Gemini 呼叫前，修正分支 commit a0762b3fee2b468099c2086e9f58f7f27b18eb45；run 52367240197 成功、56 tests、2+2 模型呼叫。V1 真實 commit 03:19:55 `2f5f822e1e58bc5cb53209fe1dbdc03ae2e0c8c7`；V2 03:20:03 `e8dcc719af172b4ee729022dd897dbbe3424c713`，同一路徑兩版獨立回讀通過。詳 [GEMINI_ISOLATED_ACCEPTANCE_20261229.md](GEMINI_ISOLATED_ACCEPTANCE_20261229.md)。正式程式 main 未合併、不開 cron、不寫今日作業；主辦人另行核准正式啟用及行情時效之前，原始備援與截止前檢查保留。
