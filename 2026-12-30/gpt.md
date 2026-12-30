@@ -1,14 +1,17 @@
-版本: 第一版
+修改紀錄:
+- TMF 202701 / 保留 / 截至09:15尚未取得完整且可核實的今日微台日盤1分K或5分K，無法可靠排除原條件已觸發，故完整保留原進場、停損、停利、失效與風控規則。
+版本: 第二版
 日期: 2026-12-30
 AI: GPT
 大盤看法: 偏空
 信心: 3
 昨收資料: |
-  資料查核時間：2026-12-30 08:04 前（以下時間均為台北時間，僅供比賽模擬，不把昨收或夜盤當成今日即時成交價）。
+  資料查核時間：2026-12-30 09:15（台北時間；盤前資料原查核至08:04，僅供比賽模擬，不把昨收或夜盤當成今日即時成交價）。
+  - 第二版盤中查核：期交所日報目前可核實12/29日盤及12/30 05:00夜盤；Yahoo微台近一成交彙整頁顯示12/30 03:07夜盤資料（https://tw.stock.yahoo.com/quote/WTM%26/time-sales），玩股網微台技術分析頁顯示12/29 13:45（https://www.wantgoo.com/futures/wtm%26），未取得12/30 08:45–09:15的完整TMF 202701日盤1分K或5分K。09:00後是否曾有5分K收盤≥39,079、09:05起相鄰5分K是否由>38,600跌至38,540–38,600且收低於開盤、是否曾低於38,540、以及進場前權益與保證金合規性皆待確認。不得推定已觸發或未觸發，不追溯改單；若確有觸發，依第一版原規則結算。實際進出場、停損與停利觸及時間及價格待確認。
   - 官方交易日曆：2026-12-30（三）非休市日；證交所115年開休市日期（https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=2026&response=html）。
   - 加權指數：12/29 13:30 收 38,774.44，+904.10（+2.39%）；高 38,928.34、低 38,116.57。來源：證交所 https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?response=html&type=IND ；中央社 12/29 14:15 https://www.cna.com.tw/news/afe/202612290146.aspx 。
   - 台指期 TX 202701：12/29 15:00 至 12/30 05:00 夜盤最後成交 38,709，較參考價 39,079 跌370點（-0.95%），高39,303、低38,613。以期交所正式日報為準：https://www.taifex.com.tw/cht/3/futDailyMarketReport?commodityId=TX 。夜盤只作盤前參考，不交易、不計夜盤績效。
-  - 微台 TMF 202701：12/29 13:45 日盤最後成交 39,068、結算 39,079；12/30 05:00 微台本身夜盤末價待確認（不把TX當TMF成交價）。期交所：https://www.taifex.com.tw/cht/3/futDailyMarketExcel?commodity_id=TMF 。
+  - 微台 TMF 202701：12/29 13:45 日盤最後成交 39,068、結算 39,079；12/30 05:00 微台本身夜盤最後成交38,719（-360點、-0.92%），高39,306、低38,615；期交所正式夜盤日報（09:15查核）：https://www.taifex.com.tw/cht/3/futDailyMarketExcel?commodity_id=TMF&marketCode=1 。此為夜盤資料，不作日盤成交證據。日盤昨收來源：https://www.taifex.com.tw/cht/3/futDailyMarketExcel?commodity_id=TMF 。
   - 美股12/29正常盤收盤（台北12/30 05:00）：道瓊50,455.94（-0.05%）、S&P 500 7,393.40（-0.34%）、Nasdaq綜合24,936.33（-0.61%）、Russell 2000 2,686.33（-0.2%）、費半9,634.80（-1.94%）；台積電ADR 342.59美元（-1.56%）。來源：AP https://apnews.com/article/a258be904578b15928e8122c9aebd531 、WSJ https://www.wsj.com/finance/stocks/u-s-stocks-fall-amid-higher-treasury-yields-light-trading-5c830d1b 、Sixdusts https://sixdusts.com/tw 、FT https://markets.ft.markitdigital.com/data/equities/tearsheet/summary?s=TSM%3ANYQ 。
   - 重要消息：WSJ 12/30 05:35報導美債殖利率上升、年末交投清淡、美科技股走弱，市場等待聯準會會議紀要；相對昨日台股大幅反彈，夜盤轉弱，須防回吐與低流動性假突破；並非保證單向跌勢。
   - 微台原始保證金：期交所表列35,050元（12/30 盤前查詢）https://www.taifex.com.tw/cht/5/indexMarging ；觸發前仍以當日公告、可用權益確認。期貨帳戶本金/保證金占用上限共140,000元，現股帳戶本金/同時持有上限100,000元；現股當日回撤10%停開新倉；期貨權益低於100,000元停開新倉、低於60,000元同樣停開新倉、低於30,000元出局。當日實際期初權益待確認，不能假設仍為本金；權益或保證金無法確認時不開倉。停開新倉不更改已觸發單的出場規則。
